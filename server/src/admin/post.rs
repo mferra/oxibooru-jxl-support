@@ -23,7 +23,7 @@ use diesel::{
     Connection, ExpressionMethods, Insertable, OptionalExtension, PgConnection, QueryDsl, QueryResult, RunQueryDsl,
     SelectableHelper,
 };
-use image::{DynamicImage, GenericImageView};
+use image::{DynamicImage, GenericImageView, RgbaImage};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -826,13 +826,20 @@ fn relate_duplicate_posts(conn: &mut PgConnection, post_id: i64, duplicate_id: i
     }
 }
 
-/// Merges pairs of related posts whose content is pixel-identical.
+/// Merges pairs of related posts whose content is the same image.
 ///
 /// Candidate pairs come from existing post relations (such as those created by the
 /// convert_posts_to_jxl task when it detects duplicates). The relation alone is not
 /// proof — users can create relations manually — so each pair is verified by decoding
-/// both files and comparing pixels exactly; related posts that are not true duplicates
-/// are left untouched.
+/// both files; related posts that are not true duplicates are left untouched.
+///
+/// Verification accepts a pair on any of three grounds, strongest first: the decoded pixels
+/// are byte-identical; or re-encoding the non-JXL side reproduces the JXL side's file exactly,
+/// which is the same test that discovered the pair; or the pixels differ by no more than
+/// [`MAX_CHANNEL_DIFF`] and [`MAX_MEAN_DIFF`]. The last two exist because a post converted to
+/// JXL has been through a lossy encode and no longer decodes back to the bytes of the original
+/// it was made from, so a byte comparison alone rejects every pair the converter records. The
+/// grounds a merge was accepted on are named in its log line.
 ///
 /// Merge policy: the post with the lower ID survives, and the higher-resolution content
 /// file is kept — with JXL preferred on equal resolution, and the smaller file preferred
@@ -846,7 +853,7 @@ pub fn merge_duplicate_posts(state: &AppState, editor: &mut PostEditor) {
 
         let _timer = Timer::new("merge_duplicate_posts");
         let merged = ProgressReporter::new(Level::INFO, "Duplicate pairs merged", PRINT_INTERVAL);
-        let skipped = ProgressReporter::new(Level::INFO, "Related pairs skipped (not pixel-identical duplicates)", None);
+        let skipped = ProgressReporter::new(Level::INFO, "Related pairs skipped (not duplicates)", None);
         let failed = ProgressReporter::new(Level::WARN, "Merges failed", None);
 
         // Relations are stored bidirectionally; parent_id < child_id picks each pair once.
@@ -876,7 +883,79 @@ pub fn merge_duplicate_posts(state: &AppState, editor: &mut PostEditor) {
     });
 }
 
-/// Verifies that a candidate pair is pixel-identical and merges `absorbed_id` into
+/// Largest per-channel difference tolerated when a pair can only be accepted on tolerance.
+///
+/// A JXL written by convert_posts_to_jxl is always lossy: `jpeg_quality_to_distance` never
+/// returns a distance of 0, and the default quality of 90 maps to a butteraugli distance of
+/// 1.0. Individual pixels around sharp edges can therefore drift a long way from the original
+/// even though the two files came from the same source image, which is what this bound allows
+/// for. It is deliberately loose because it is not the discriminating test — [`MAX_MEAN_DIFF`]
+/// is.
+const MAX_CHANNEL_DIFF: u8 = 48;
+
+/// Largest mean per-channel difference tolerated when a pair can only be accepted on tolerance.
+///
+/// This is what actually separates a lossy copy of an image from a different image: a copy
+/// stays well below one level on average no matter how badly a handful of pixels ring, while
+/// two genuinely different images average several levels apart even when they look alike.
+const MAX_MEAN_DIFF: f64 = 1.0;
+
+/// Returns the largest and the mean per-channel absolute difference between two images of
+/// equal dimensions, over RGBA. A result of `(0, 0.0)` means the two are byte-identical.
+fn pixel_difference(left: &RgbaImage, right: &RgbaImage) -> (u8, f64) {
+    let (left, right) = (left.as_raw(), right.as_raw());
+    let mut max_diff = 0;
+    let mut total_diff = 0u64;
+    for (left_channel, right_channel) in left.iter().zip(right) {
+        let diff = left_channel.abs_diff(*right_channel);
+        max_diff = max_diff.max(diff);
+        total_diff += u64::from(diff);
+    }
+    let mean_diff = if left.is_empty() {
+        0.0
+    } else {
+        total_diff as f64 / left.len() as f64
+    };
+    (max_diff, mean_diff)
+}
+
+/// Reproduces the test that made convert_posts_to_jxl record the pair in the first place:
+/// encoding the non-JXL side at the configured quality has to yield the JXL side's file byte
+/// for byte. That is exact rather than approximate, and it holds however lossy the conversion
+/// was, so it is tried before falling back to a tolerance.
+///
+/// Only meaningful when exactly one side of the pair is stored as JXL; with both or neither
+/// there is no lossy hop to reproduce. It also fails, correctly but unhelpfully, if
+/// `transcoding.image_quality` has been changed or libjxl has been updated since the JXL was
+/// written, which is what the tolerance fallback exists for.
+fn reencodes_to_jxl_file(
+    state: &AppState,
+    left: (MimeType, &Path, &DynamicImage),
+    right: (MimeType, &Path, &DynamicImage),
+) -> bool {
+    let (jxl_path, source_image) = match (left.0 == MimeType::Jxl, right.0 == MimeType::Jxl) {
+        (true, false) => (left.1, right.2),
+        (false, true) => (right.1, left.2),
+        _ => return false,
+    };
+
+    let reencoded = match encode::to_jxl(source_image, state.config.transcoding.image_quality) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            debug!("Could not re-encode content for comparison against {}: {err}", jxl_path.display());
+            return false;
+        }
+    };
+    match std::fs::read(jxl_path) {
+        Ok(stored) => stored == reencoded,
+        Err(err) => {
+            debug!("Could not read {} for comparison: {err}", jxl_path.display());
+            false
+        }
+    }
+}
+
+/// Verifies that a candidate pair really is the same image and merges `absorbed_id` into
 /// `merge_to_id` if so. `merge_to_id` must be the lower ID of the pair.
 fn merge_pair_if_duplicate(
     state: &AppState,
@@ -948,16 +1027,54 @@ fn merge_pair_if_duplicate(
         }
     };
 
-    if merge_to_image.dimensions() != absorbed_image.dimensions()
-        || merge_to_image.to_rgba8().as_raw() != absorbed_image.to_rgba8().as_raw()
-    {
-        info!("Posts {merge_to_id} and {absorbed_id}: skipped — contents are not pixel-identical");
+    if merge_to_image.dimensions() != absorbed_image.dimensions() {
+        let (merge_to_width, merge_to_height) = merge_to_image.dimensions();
+        let (absorbed_width, absorbed_height) = absorbed_image.dimensions();
+        info!(
+            "Posts {merge_to_id} and {absorbed_id}: skipped — contents differ in size \
+             ({merge_to_width}x{merge_to_height} vs {absorbed_width}x{absorbed_height})"
+        );
         skipped.increment();
         return;
     }
 
+    // Scoped so the two RGBA copies are freed before the re-encode below, which needs a
+    // large buffer of its own.
+    let (max_diff, mean_diff) = {
+        let merge_to_rgba = merge_to_image.to_rgba8();
+        let absorbed_rgba = absorbed_image.to_rgba8();
+        pixel_difference(&merge_to_rgba, &absorbed_rgba)
+    };
+
+    // Three ways to accept a pair, strongest evidence first. Exact equality only holds while
+    // both files are still in the format they were uploaded in; as soon as one side has been
+    // converted to JXL its pixels have been through a lossy hop and can never match the other
+    // side's byte for byte, which is the case for every pair convert_posts_to_jxl records.
+    let evidence = if max_diff == 0 {
+        String::from("pixels are identical")
+    } else if reencodes_to_jxl_file(
+        state,
+        (merge_to.mime_type, merge_to_path.as_path(), &merge_to_image),
+        (absorbed.mime_type, absorbed_path.as_path(), &absorbed_image),
+    ) {
+        format!(
+            "re-encoding reproduces the JXL file byte for byte \
+             (max channel diff {max_diff}, mean {mean_diff:.4})"
+        )
+    } else if max_diff <= MAX_CHANNEL_DIFF && mean_diff <= MAX_MEAN_DIFF {
+        format!("pixels match within the lossy-JXL tolerance (max channel diff {max_diff}, mean {mean_diff:.4})")
+    } else {
+        info!(
+            "Posts {merge_to_id} and {absorbed_id}: skipped — contents are not the same image \
+             (max channel diff {max_diff}, mean {mean_diff:.4}; tolerated up to {MAX_CHANNEL_DIFF} \
+             and {MAX_MEAN_DIFF:.4})"
+        );
+        skipped.increment();
+        return;
+    };
+
     // Keep the higher-resolution file; on equal resolution prefer JXL, then the smaller file.
-    // Pixel-identical content means the resolutions always match today, so the tiebreakers are
+    // Verification requires the two to have the same dimensions today, so the tiebreakers are
     // what actually decide; the resolution comparison is what should hold first if the duplicate
     // check is ever relaxed to accept content that isn't the same size. Dimensions come from the
     // decoded images rather than the database so a stale width/height can't pick the wrong file.
@@ -988,7 +1105,7 @@ fn merge_pair_if_duplicate(
             };
             info!(
                 "Merged post {absorbed_id} into post {merge_to_id} \
-                 (kept {kept_mime} content, {kept_pixels} px, {kept_size} B)"
+                 (kept {kept_mime} content, {kept_pixels} px, {kept_size} B; {evidence})"
             );
             merged.increment();
         }
@@ -1011,7 +1128,7 @@ const ASPECT_RATIO_TOLERANCE: f64 = 0.02;
 
 /// Merges still-image posts that share the exact same pHash.
 ///
-/// Meant to run after merge_duplicate_posts. That task only merges pixel-identical pairs; this
+/// Meant to run after merge_duplicate_posts. That task only merges verified pairs of equal size; this
 /// one also catches the same picture saved at another resolution or quality. An equal pHash is
 /// strong but not conclusive evidence, so posts are only merged when both are still images with
 /// matching aspect ratios, and groups larger than [`MAX_PHASH_GROUP_SIZE`] are skipped.
@@ -1319,7 +1436,10 @@ fn user_query(state: &AppState, editor: &mut PostEditor) -> AdminResult<Vec<i64>
 
 #[cfg(test)]
 mod test {
-    use super::{aspect_ratios_match, merge_duplicate_phash_posts, phash_merge_preference};
+    use super::{
+        MAX_CHANNEL_DIFF, MAX_MEAN_DIFF, aspect_ratios_match, merge_duplicate_phash_posts, phash_merge_preference,
+        pixel_difference,
+    };
     use crate::admin::{self, AdminResult};
     use crate::model::enums::MimeType;
     use crate::model::post::Post;
@@ -1327,8 +1447,13 @@ mod test {
     use crate::test::*;
     use diesel::dsl::exists;
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
+    use image::RgbaImage;
     use serial_test::{parallel, serial};
     use std::cmp::Ordering;
+
+    const WIDTH: u32 = 8;
+    const HEIGHT: u32 = 8;
+    const CHANNELS: usize = (WIDTH * HEIGHT * 4) as usize;
 
     fn load_post(post_id: i64) -> AdminResult<Post> {
         Ok(post::table
@@ -1421,5 +1546,51 @@ mod test {
 
         reset_database();
         Ok(())
+    }
+
+    /// An image of a single repeated RGBA pixel.
+    fn flat(pixel: [u8; 4]) -> RgbaImage {
+        RgbaImage::from_raw(WIDTH, HEIGHT, pixel.repeat((WIDTH * HEIGHT) as usize)).unwrap()
+    }
+
+    #[test]
+    fn identical_images_have_no_difference() {
+        assert_eq!(pixel_difference(&flat([12, 34, 56, 255]), &flat([12, 34, 56, 255])), (0, 0.0));
+    }
+
+    #[test]
+    fn difference_is_absolute_and_symmetric() {
+        let (left, right) = (flat([0, 0, 0, 0]), flat([10, 10, 10, 10]));
+        assert_eq!(pixel_difference(&left, &right), (10, 10.0));
+        assert_eq!(pixel_difference(&right, &left), (10, 10.0));
+    }
+
+    #[test]
+    fn alpha_differences_are_counted() {
+        // Only one channel in four differs, and it differs by the full range.
+        assert_eq!(pixel_difference(&flat([0, 0, 0, 255]), &flat([0, 0, 0, 0])), (255, 255.0 / 4.0));
+    }
+
+    /// A handful of badly rung pixels is what a lossy JXL hop looks like: the worst channel
+    /// lands far from the original, but the average barely moves.
+    #[test]
+    fn a_few_outliers_stay_within_tolerance() {
+        let mut rung = vec![0; CHANNELS];
+        rung[0] = MAX_CHANNEL_DIFF;
+        let rung = RgbaImage::from_raw(WIDTH, HEIGHT, rung).unwrap();
+
+        let (max_diff, mean_diff) = pixel_difference(&flat([0, 0, 0, 0]), &rung);
+        assert_eq!(max_diff, MAX_CHANNEL_DIFF);
+        assert!(mean_diff <= MAX_MEAN_DIFF, "mean {mean_diff} should be within {MAX_MEAN_DIFF}");
+    }
+
+    /// A shift of a few levels spread over every channel is not compression noise, and the mean
+    /// bound is what has to reject it even though no single channel is anywhere near the
+    /// per-channel bound.
+    #[test]
+    fn a_uniform_shift_exceeds_the_mean_tolerance() {
+        let (max_diff, mean_diff) = pixel_difference(&flat([0, 0, 0, 0]), &flat([4, 4, 4, 4]));
+        assert!(max_diff <= MAX_CHANNEL_DIFF);
+        assert!(mean_diff > MAX_MEAN_DIFF, "mean {mean_diff} should exceed {MAX_MEAN_DIFF}");
     }
 }
