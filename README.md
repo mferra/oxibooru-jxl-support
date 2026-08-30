@@ -323,8 +323,9 @@ For cron/CI use, pass the task name directly to run it once, non-interactively, 
 | `find_orphan_files`     | List post files and thumbnails that no post uses, optionally deleting them |
 | `convert_posts_to_jxl`  | Re-encode static image posts as JXL and regenerate thumbnails   |
 | `calculate_phash`       | Compute perceptual hash for posts that don't have one yet       |
+| `recalculate_phash_total` | Recompute the perceptual hash of every post, including hashed ones |
 | `merge_duplicate_posts` | Merge related posts that hold the same image                    |
-| `merge_duplicate_phash_posts` | Merge still-image posts that share the exact same pHash   |
+| `merge_duplicate_phash_posts` | Merge posts that share a pHash and hold the same image, including copies at a different resolution |
 
 ### `regenerate_thumbnails`
 
@@ -384,16 +385,55 @@ Every kept file is logged with the reason. Empty directories are left in place.
 
 ### `merge_duplicate_phash_posts`
 
-Merges still-image posts whose pHash is exactly equal. Run it after `merge_duplicate_posts`, which only merges related pairs of equal size after comparing their pixels (allowing for lossy JXL conversion); this task also catches the same picture saved at another resolution or quality.
+Finds duplicates by pHash instead of waiting for someone to relate them, and merges the ones it
+can verify. This is the task to run after `calculate_phash` when the same image was uploaded more
+than once in different formats or at different resolutions.
 
-In each group of posts sharing a pHash, the post with the highest resolution survives. On equal resolution a JXL post wins, then the smaller file, then the lower ID. The others are merged into it: tags, pools, scores, favorites, comments, descriptions and relations move to the survivor, and each merge is recorded as a snapshot. The survivor keeps its own file.
+```
+Please select a task: merge_duplicate_phash_posts
+Select posts (leave blank to select all, enter "done" when finished):
+```
 
-An equal pHash is strong but not conclusive evidence, so two safeguards apply:
+Candidates are every group of **still-image** posts sharing the same `phash` value. A shared hash
+is only a candidate, never a decision: the hash is 64 bits from a 32×32 **grayscale** downsample,
+so recolours, censored or translated edits, changed watermarks, and flat low-detail images all
+collide with things that are not duplicates. Every candidate is decoded and verified before
+anything is merged:
 
-- Posts whose aspect ratio differs from the survivor's by more than 2% are skipped (crops, letterboxed or stretched copies).
-- Groups of more than 20 posts are skipped and logged. Low-detail images such as blank pages or solid fills tend to collide on one hash.
+| Situation                        | Accepted when                                                       |
+|----------------------------------|---------------------------------------------------------------------|
+| Same dimensions                  | pixels are identical, or re-encoding reproduces the JXL file byte for byte, or the pixels differ within the lossy-JXL tolerance |
+| Different dimensions             | aspect ratios agree within 1%, and after resampling both sides to 256×256 the mean channel difference is ≤ 8.0, the mean difference between their 16×16 grid of RGB tile averages is ≤ 2.0, and no single tile average differs by more than 16.0 |
 
-Posts without a pHash are ignored, so run `calculate_phash` first. Restrict the post selection with a query to try it on a subset before running it on everything.
+The three bounds on the second row each catch something the others miss. Resampling error is
+noise that cancels inside a tile average, so the mean pixel bound can be loose enough to tolerate
+it while the tile bound stays tight — and a **recolour** doesn't cancel, which matters because the
+pHash that proposed the pair was computed on grayscale and never saw the colour at all. A **local
+edit** (a censored region, an added watermark, a translated bubble) barely moves either average
+over the whole frame, and is caught by the worst single tile instead.
+
+The numbers are a starting point, not a calibration. Run the task on a sample of your own library
+first and read the measurements it logs for both merges and rejections before trusting them
+wholesale.
+
+Pairs that fail are logged with the measurements and left untouched, as are:
+
+- posts whose `phash` is NULL (run `calculate_phash` first — the task reports how many there are),
+- anything that is not a still image (a pHash from one representative frame proves nothing about the rest of an animation),
+- groups of more than 20 posts sharing a hash, which is the signature of a low-detail image the hash cannot discriminate rather than a real set of duplicates,
+- pairs where the smaller image is under 64px on its shortest side, which is too little detail to judge.
+
+Merge policy is the same as `merge_duplicate_posts`: the **lower post ID survives**, and the
+**higher-resolution content file is kept** (JXL preferred at equal resolution, then the smaller
+file). Tags, pools, scores, favorites, comments, descriptions, and relations are merged into the
+surviving post exactly as the post-merge API does, and a merge snapshot is recorded for auditing.
+The surviving post's pHash is updated when it ends up holding the other post's file.
+
+Absorbed content files are only deleted from disk when `delete_source_files` is enabled in
+`config.toml`; otherwise the merge is still performed and the task says so at the end.
+
+> Merges are not undoable beyond the snapshot record. Run the task on a narrow selection first
+> (e.g. a single tag) and read the log before turning it loose on the whole library.
 
 ---
 

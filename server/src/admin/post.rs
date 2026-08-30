@@ -1,6 +1,6 @@
 use crate::admin::input::PostEditor;
 use crate::admin::{AdminResult, PRINT_INTERVAL, ProgressReporter, input};
-use crate::api::error::ApiResult;
+use crate::api::error::{ApiError, ApiResult};
 use crate::app::AppState;
 use crate::config::ThumbnailFormat;
 use crate::content::encode;
@@ -18,7 +18,7 @@ use crate::search::Builder;
 use crate::search::post::{QueryBuilder, Token};
 use crate::time::{DateTime, Timer};
 use crate::{admin, snapshot, update};
-use diesel::dsl::{count_star, exists};
+use diesel::dsl::exists;
 use diesel::{
     Connection, ExpressionMethods, Insertable, OptionalExtension, PgConnection, QueryDsl, QueryResult, RunQueryDsl,
     SelectableHelper,
@@ -870,7 +870,7 @@ pub fn merge_duplicate_posts(state: &AppState, editor: &mut PostEditor) {
             if !selected.contains(&merge_to_id) || !selected.contains(&absorbed_id) {
                 continue;
             }
-            merge_pair_if_duplicate(state, merge_to_id, absorbed_id, &merged, &skipped, &failed);
+            merge_pair_if_duplicate(state, merge_to_id, absorbed_id, false, &merged, &skipped, &failed);
         }
 
         if !state.config.delete_source_files {
@@ -881,6 +881,130 @@ pub fn merge_duplicate_posts(state: &AppState, editor: &mut PostEditor) {
         }
         Ok(())
     });
+}
+
+/// Merges posts that share a perceptual hash.
+///
+/// Where [`merge_duplicate_posts`] can only look at pairs somebody (or the JXL converter)
+/// already related, this task finds candidates on its own: every group of still-image posts
+/// whose `phash` column holds the same value. That is what catches a re-upload nobody ever
+/// linked, at whatever resolution and in whatever format it was stored.
+///
+/// A shared pHash is not evidence of anything on its own. The hash is 64 bits taken from a
+/// 32x32 **grayscale** downsample, so a recolour, a censored or translated edit, a changed
+/// watermark, and a flat near-uniform image all collide with things they are not duplicates of.
+/// Every candidate is therefore decoded and verified by [`same_image_evidence`] exactly as a
+/// related pair is, and unverified candidates are left alone. Groups larger than
+/// [`MAX_CLUSTER_SIZE`] are skipped untouched, because a bucket that size is the signature of a
+/// low-detail image the hash cannot discriminate rather than a windfall of duplicates.
+///
+/// Unlike [`merge_duplicate_posts`], this task accepts contents that differ in size, via
+/// [`same_image_at_different_scale`]. That rung is the only one that can accept a pair whose
+/// two sides were never the same pixels, which is why it lives here and not in the
+/// relation-based task.
+///
+/// Posts whose `phash` is NULL are invisible to this task; run `calculate_phash` first.
+/// Merge policy, metadata handling, and snapshots are the same as [`merge_duplicate_posts`].
+pub fn merge_duplicate_phash_posts(state: &AppState, editor: &mut PostEditor) {
+    input::user_input_loop(state, editor, |state: &AppState, editor: &mut PostEditor| {
+        let post_ids = user_query(state, editor)?;
+        let selected: HashSet<i64> = post_ids.into_iter().collect();
+
+        let _timer = Timer::new("merge_duplicate_phash_posts");
+        let merged = ProgressReporter::new(Level::INFO, "Duplicate pairs merged", PRINT_INTERVAL);
+        let skipped = ProgressReporter::new(Level::INFO, "Candidate pairs skipped (not duplicates)", None);
+        let failed = ProgressReporter::new(Level::WARN, "Merges failed", None);
+
+        let unhashed: i64 = post::table
+            .filter(post::phash.is_null())
+            .filter(post::type_.eq(PostType::Image))
+            .count()
+            .get_result(&mut state.connection_pool.get_blocking()?)?;
+        if unhashed > 0 {
+            warn!(
+                "{unhashed} image posts have no pHash and cannot be considered by this task. \
+                 Run calculate_phash first to include them."
+            );
+        }
+
+        let clusters = phash_clusters(state, &selected)?;
+        let candidate_count: usize = clusters.iter().map(Vec::len).sum();
+        info!("Examining {} pHash clusters covering {candidate_count} posts", clusters.len());
+
+        // Merges mutate many shared tables and can cascade into other clusters, so candidates
+        // are processed sequentially. Every post in a cluster is verified against the same
+        // anchor, which is sound because equal pHashes are transitive; the anchor is the lowest
+        // ID in the cluster, so it is also the post that survives each of its own merges. A
+        // member the anchor rejects is left alone rather than tried against the other members,
+        // so a cluster holding two unrelated images that happen to collide loses at most the
+        // merges within the group that doesn't contain the anchor.
+        for cluster in clusters {
+            let Some((&anchor_id, absorbed_ids)) = cluster.split_first() else {
+                continue;
+            };
+            for &absorbed_id in absorbed_ids {
+                admin::is_cancelled()?;
+                merge_pair_if_duplicate(state, anchor_id, absorbed_id, true, &merged, &skipped, &failed);
+            }
+        }
+
+        if !state.config.delete_source_files {
+            info!(
+                "delete_source_files is disabled, so absorbed posts' files were left on disk. \
+                 Enable it in config.toml for merges to free disk space."
+            );
+        }
+        Ok(())
+    });
+}
+
+/// Largest group of posts sharing a pHash that is still worth examining.
+///
+/// The hash cannot discriminate between low-detail images — a flat background, a mostly white
+/// screenshot — so those pile into a handful of very popular hash values. A group past this
+/// size is far more likely to be one of those buckets than a real set of duplicates, and
+/// examining it would mean decoding every member to reject them all.
+const MAX_CLUSTER_SIZE: usize = 20;
+
+/// Groups still-image posts by pHash, returning the IDs in each group of two or more.
+///
+/// Rows are ordered by `(phash, id)`, which the partial index on `phash` can supply directly, so
+/// equal hashes arrive adjacent and each group is already in ascending ID order. Posts outside
+/// `selected` are dropped after grouping rather than in the query: filtering in SQL would turn a
+/// half-selected pair into a group of one and hide the fact that it existed at all.
+fn phash_clusters(state: &AppState, selected: &HashSet<i64>) -> AdminResult<Vec<Vec<i64>>> {
+    let rows: Vec<(i64, Option<i64>)> = post::table
+        .select((post::id, post::phash))
+        .filter(post::phash.is_not_null())
+        .filter(post::type_.eq(PostType::Image))
+        .order((post::phash, post::id))
+        .load(&mut state.connection_pool.get_blocking()?)?;
+
+    let mut clusters = Vec::new();
+    for group in rows.chunk_by(|(_, left), (_, right)| left == right) {
+        if group.len() < 2 {
+            continue;
+        }
+        if group.len() > MAX_CLUSTER_SIZE {
+            let phash = group[0].1.unwrap_or_default();
+            warn!(
+                "Skipping pHash cluster {phash:#018x} of {} posts — too large to be plausible duplicates \
+                 (limit {MAX_CLUSTER_SIZE})",
+                group.len()
+            );
+            continue;
+        }
+
+        let cluster: Vec<i64> = group
+            .iter()
+            .map(|&(post_id, _)| post_id)
+            .filter(|post_id| selected.contains(post_id))
+            .collect();
+        if cluster.len() >= 2 {
+            clusters.push(cluster);
+        }
+    }
+    Ok(clusters)
 }
 
 /// Largest per-channel difference tolerated when a pair can only be accepted on tolerance.
@@ -899,6 +1023,51 @@ const MAX_CHANNEL_DIFF: u8 = 48;
 /// stays well below one level on average no matter how badly a handful of pixels ring, while
 /// two genuinely different images average several levels apart even when they look alike.
 const MAX_MEAN_DIFF: f64 = 1.0;
+
+/// Size both sides are resampled to before being compared at different scales.
+///
+/// Small enough that the comparison costs little next to the decode that precedes it, and large
+/// enough to keep the detail that separates a re-encode from an edit.
+const COMPARISON_SIZE: u32 = 256;
+
+/// Number of tiles per axis used by [`tile_differences`].
+const TILE_GRID: u32 = 16;
+
+/// Number of tiles in that grid.
+const TILE_COUNT: usize = (TILE_GRID * TILE_GRID) as usize;
+
+/// How far two aspect ratios may differ, as a fraction, before the pair is treated as a crop
+/// rather than a rescale. Rounding a scaled dimension to a whole pixel is what this allows for.
+const MAX_ASPECT_RATIO_DIFF: f64 = 0.01;
+
+/// Shortest side the smaller of two differently sized images must have to be compared at all.
+/// Below this there is too little left after resampling to tell a duplicate from a coincidence.
+const MIN_RESCALE_SIDE: u32 = 64;
+
+/// Largest mean per-channel difference tolerated between two images resampled to
+/// [`COMPARISON_SIZE`]. Much looser than [`MAX_MEAN_DIFF`], because resampling two files that
+/// have been through different lossy hops disagrees pixel by pixel over the whole frame even
+/// when they hold the same image. What this bound is for is a pair that disagrees everywhere
+/// and in every direction — different line art, different shading — which no amount of local
+/// averaging will forgive.
+const MAX_RESCALED_MEAN_DIFF: f64 = 8.0;
+
+/// Largest mean difference tolerated between the RGB tile averages of two rescaled images.
+///
+/// Tight where [`MAX_RESCALED_MEAN_DIFF`] is loose, and that is the point of having both.
+/// Resampling error is noise: it is as often positive as negative, so it cancels almost
+/// completely inside a tile average even while it is large pixel by pixel. A recolour does not
+/// cancel, because it moves every pixel of a tile the same way — and pHash, computed on luma,
+/// is blind to it. So a bound here can be a small number of levels without rejecting duplicates.
+const MAX_TILE_MEAN_DIFF: f64 = 2.0;
+
+/// Largest difference tolerated between any single pair of corresponding tile averages.
+///
+/// A censored region, an added watermark, a translated speech bubble: an edit confined to a
+/// small part of the frame barely moves an average taken over the whole of it, and would pass
+/// both bounds above. It cannot hide from the tile it happens in, of which there are only
+/// [`TILE_COUNT`].
+const MAX_TILE_PEAK_DIFF: f64 = 16.0;
 
 /// Returns the largest and the mean per-channel absolute difference between two images of
 /// equal dimensions, over RGBA. A result of `(0, 0.0)` means the two are byte-identical.
@@ -955,12 +1124,224 @@ fn reencodes_to_jxl_file(
     }
 }
 
+/// Returns the largest and the mean absolute difference between the RGB tile averages of two
+/// images.
+///
+/// The images are divided into a [`TILE_GRID`] x [`TILE_GRID`] grid and each tile is reduced to
+/// its mean red, green, and blue; the two results are taken over those averages. Alpha is left
+/// out: it is covered by [`pixel_difference`], and a tile average of it says little. Images of
+/// any size may be compared, though the callers here always pass two of [`COMPARISON_SIZE`].
+fn tile_differences(left: &RgbaImage, right: &RgbaImage) -> (f64, f64) {
+    let left = tile_means(left);
+    let right = tile_means(right);
+    let diffs = left
+        .iter()
+        .zip(right.iter())
+        .map(|(left_mean, right_mean)| (left_mean - right_mean).abs());
+
+    let mut peak_diff = 0.0f64;
+    let mut total_diff = 0.0;
+    for diff in diffs {
+        peak_diff = peak_diff.max(diff);
+        total_diff += diff;
+    }
+    (peak_diff, total_diff / left.len() as f64)
+}
+
+/// Mean red, green, and blue of each tile of a [`TILE_GRID`] x [`TILE_GRID`] grid over `image`,
+/// in row-major order.
+///
+/// An image with a side shorter than [`TILE_GRID`] leaves whole tiles with no pixels in them,
+/// and those are reported as zero. Both sides of a comparison are always the same size and so
+/// have the same empty tiles, which keeps the difference between them correct, but it dilutes
+/// the mean over the grid. Callers here always pass two images of [`COMPARISON_SIZE`], where
+/// every tile is full.
+fn tile_means(image: &RgbaImage) -> [f64; TILE_COUNT * 3] {
+    let mut sums = [0f64; TILE_COUNT * 3];
+    let mut counts = [0f64; TILE_COUNT];
+    for (x, y, pixel) in image.enumerate_pixels() {
+        // Division is by the image's own dimensions rather than a fixed tile size, so a
+        // dimension that isn't a multiple of TILE_GRID spreads the remainder over the grid
+        // instead of dropping it. The image is non-empty here, or this loop would not run.
+        let (row, column) = (y * TILE_GRID / image.height(), x * TILE_GRID / image.width());
+        let tile = (row * TILE_GRID + column) as usize;
+        for channel in 0..3 {
+            sums[tile * 3 + channel] += f64::from(pixel[channel]);
+        }
+        counts[tile] += 1.0;
+    }
+    for (tile, count) in counts.into_iter().enumerate() {
+        if count > 0.0 {
+            for channel in 0..3 {
+                sums[tile * 3 + channel] /= count;
+            }
+        }
+    }
+    sums
+}
+
+/// Decides whether two images of different sizes are the same image, by resampling both to a
+/// common size and comparing them there. Returns the evidence for a match, or the reason there
+/// isn't one.
+///
+/// This is the only rung that can accept a pair whose two sides were never the same pixels, so
+/// it is deliberately narrow. A crop is rejected on aspect ratio; a wholly different image on
+/// the mean pixel difference; a recolour, to which the pHash that proposed the pair is blind, on
+/// the mean tile difference; a local edit on the worst single tile; and anything too small to
+/// say much about either way is rejected outright.
+fn same_image_at_different_scale(left: &DynamicImage, right: &DynamicImage) -> Result<String, String> {
+    let (left_width, left_height) = left.dimensions();
+    let (right_width, right_height) = right.dimensions();
+    let sizes = format!("{left_width}x{left_height} and {right_width}x{right_height}");
+    if left_width == 0 || left_height == 0 || right_width == 0 || right_height == 0 {
+        return Err(format!("contents differ in size and one of them is empty ({sizes})"));
+    }
+
+    let left_aspect = f64::from(left_width) / f64::from(left_height);
+    let right_aspect = f64::from(right_width) / f64::from(right_height);
+    let aspect_diff = (left_aspect - right_aspect).abs() / left_aspect;
+    if aspect_diff > MAX_ASPECT_RATIO_DIFF {
+        let (percent, tolerated) = (100.0 * aspect_diff, 100.0 * MAX_ASPECT_RATIO_DIFF);
+        return Err(format!(
+            "contents have different aspect ratios ({sizes}, {percent:.2}% apart; \
+             tolerated up to {tolerated:.2}%)"
+        ));
+    }
+
+    let shortest_side = left_width.min(left_height).min(right_width).min(right_height);
+    if shortest_side < MIN_RESCALE_SIDE {
+        return Err(format!(
+            "contents differ in size ({sizes}) and the smaller one is {shortest_side}px on its shortest \
+             side, too little to tell a duplicate from a coincidence (minimum {MIN_RESCALE_SIDE}px)"
+        ));
+    }
+
+    // Both sides go through the same filter at the same target size. Resampling only the larger
+    // one would leave it measurably softer than the other, and that difference — which has
+    // nothing to do with the images — is the same size as the one being measured.
+    let rescale = |image: &DynamicImage| {
+        image
+            .resize_exact(COMPARISON_SIZE, COMPARISON_SIZE, image::imageops::FilterType::Lanczos3)
+            .to_rgba8()
+    };
+    let left = rescale(left);
+    let right = rescale(right);
+
+    let (tile_peak_diff, tile_mean_diff) = tile_differences(&left, &right);
+    // Ringing from the resample puts the worst single channel far from the original even for a
+    // true duplicate, so there is no per-channel bound here as there is on the equal-size rungs.
+    let (_, mean_diff) = pixel_difference(&left, &right);
+    let measurements = format!("mean {mean_diff:.4}, tile mean {tile_mean_diff:.4}, worst tile {tile_peak_diff:.4}");
+    if mean_diff <= MAX_RESCALED_MEAN_DIFF
+        && tile_mean_diff <= MAX_TILE_MEAN_DIFF
+        && tile_peak_diff <= MAX_TILE_PEAK_DIFF
+    {
+        Ok(format!(
+            "rescaled copies match at {COMPARISON_SIZE}x{COMPARISON_SIZE} ({measurements}); \
+             stored at {sizes}"
+        ))
+    } else {
+        Err(format!(
+            "contents are not the same image rescaled ({sizes}, {measurements}; tolerated up to \
+             {MAX_RESCALED_MEAN_DIFF:.4}, {MAX_TILE_MEAN_DIFF:.4} and {MAX_TILE_PEAK_DIFF:.4})"
+        ))
+    }
+}
+
+/// Decides whether two decoded post contents are the same image, returning either the evidence
+/// the decision rests on or the reason the pair was rejected. Both end up in the logs.
+///
+/// A pair of equal dimensions is accepted on any of three grounds, strongest evidence first.
+/// Exact equality only holds while both files are still in the format they were uploaded in; as
+/// soon as one side has been converted to JXL its pixels have been through a lossy hop and can
+/// never match the other side's byte for byte, which is the case for every pair
+/// `convert_posts_to_jxl` records.
+///
+/// A pair whose contents differ in size is rejected unless `allow_rescale` is set, in which case
+/// it goes to [`same_image_at_different_scale`].
+fn same_image_evidence(
+    state: &AppState,
+    allow_rescale: bool,
+    left: (MimeType, &Path, &DynamicImage),
+    right: (MimeType, &Path, &DynamicImage),
+) -> Result<String, String> {
+    let (left_image, right_image) = (left.2, right.2);
+    if left_image.dimensions() != right_image.dimensions() {
+        if !allow_rescale {
+            let (left_width, left_height) = left_image.dimensions();
+            let (right_width, right_height) = right_image.dimensions();
+            return Err(format!(
+                "contents differ in size ({left_width}x{left_height} vs {right_width}x{right_height})"
+            ));
+        }
+        return same_image_at_different_scale(left_image, right_image);
+    }
+
+    // Scoped so the two RGBA copies are freed before the re-encode below, which needs a
+    // large buffer of its own.
+    let (max_diff, mean_diff) = {
+        let left_rgba = left_image.to_rgba8();
+        let right_rgba = right_image.to_rgba8();
+        pixel_difference(&left_rgba, &right_rgba)
+    };
+
+    if max_diff == 0 {
+        Ok(String::from("pixels are identical"))
+    } else if reencodes_to_jxl_file(state, left, right) {
+        Ok(format!(
+            "re-encoding reproduces the JXL file byte for byte \
+             (max channel diff {max_diff}, mean {mean_diff:.4})"
+        ))
+    } else if max_diff <= MAX_CHANNEL_DIFF && mean_diff <= MAX_MEAN_DIFF {
+        Ok(format!(
+            "pixels match within the lossy-JXL tolerance (max channel diff {max_diff}, mean {mean_diff:.4})"
+        ))
+    } else {
+        Err(format!(
+            "contents are not the same image (max channel diff {max_diff}, mean {mean_diff:.4}; \
+             tolerated up to {MAX_CHANNEL_DIFF} and {MAX_MEAN_DIFF:.4})"
+        ))
+    }
+}
+
+/// Keeps a surviving post's pHash consistent with the content it ended up holding.
+///
+/// [`update::post::merge`] copies the absorbed post's file and metadata onto the survivor when
+/// its content wins, but not its pHash — harmless while duplicates had to be the same size, and
+/// wrong as soon as [`same_image_at_different_scale`] lets a differently sized file win. The
+/// absorbed post's hash describes exactly the file that was kept, so it is simply moved across;
+/// only when it has none does the survivor's now-stale hash have to be recomputed from the file,
+/// which costs another decode.
+fn carry_phash_to_survivor(state: &AppState, conn: &mut PgConnection, merge_to: &Post, absorbed: &Post) {
+    let result = match absorbed.phash {
+        Some(phash) => diesel::update(post::table.find(merge_to.id))
+            .set(post::phash.eq(phash))
+            .execute(conn)
+            .map(|_| ())
+            .map_err(ApiError::from),
+        // Nothing to carry across, and no stale hash to correct.
+        None if merge_to.phash.is_none() => return,
+        None => update::post::recompute_phash(&state.config, conn, merge_to.id),
+    };
+    if let Err(err) = result {
+        warn!(
+            "Post {} kept the absorbed content but its pHash could not be updated: {err}. \
+             Run recalculate_phash_total to correct it.",
+            merge_to.id
+        );
+    }
+}
+
 /// Verifies that a candidate pair really is the same image and merges `absorbed_id` into
 /// `merge_to_id` if so. `merge_to_id` must be the lower ID of the pair.
+///
+/// `allow_rescale` lets a pair whose contents differ in size be accepted; see
+/// [`same_image_at_different_scale`] for what that costs.
 fn merge_pair_if_duplicate(
     state: &AppState,
     merge_to_id: i64,
     absorbed_id: i64,
+    allow_rescale: bool,
     merged: &ProgressReporter,
     skipped: &ProgressReporter,
     failed: &ProgressReporter,
@@ -1003,7 +1384,7 @@ fn merge_pair_if_duplicate(
 
     // Pixel comparison of a single frame only proves identity for still images.
     if merge_to.type_ != PostType::Image || absorbed.type_ != PostType::Image {
-        info!("Posts {merge_to_id} and {absorbed_id}: skipped — related pair is not a pair of still images");
+        info!("Posts {merge_to_id} and {absorbed_id}: skipped — candidate pair is not a pair of still images");
         skipped.increment();
         return;
     }
@@ -1027,50 +1408,18 @@ fn merge_pair_if_duplicate(
         }
     };
 
-    if merge_to_image.dimensions() != absorbed_image.dimensions() {
-        let (merge_to_width, merge_to_height) = merge_to_image.dimensions();
-        let (absorbed_width, absorbed_height) = absorbed_image.dimensions();
-        info!(
-            "Posts {merge_to_id} and {absorbed_id}: skipped — contents differ in size \
-             ({merge_to_width}x{merge_to_height} vs {absorbed_width}x{absorbed_height})"
-        );
-        skipped.increment();
-        return;
-    }
-
-    // Scoped so the two RGBA copies are freed before the re-encode below, which needs a
-    // large buffer of its own.
-    let (max_diff, mean_diff) = {
-        let merge_to_rgba = merge_to_image.to_rgba8();
-        let absorbed_rgba = absorbed_image.to_rgba8();
-        pixel_difference(&merge_to_rgba, &absorbed_rgba)
-    };
-
-    // Three ways to accept a pair, strongest evidence first. Exact equality only holds while
-    // both files are still in the format they were uploaded in; as soon as one side has been
-    // converted to JXL its pixels have been through a lossy hop and can never match the other
-    // side's byte for byte, which is the case for every pair convert_posts_to_jxl records.
-    let evidence = if max_diff == 0 {
-        String::from("pixels are identical")
-    } else if reencodes_to_jxl_file(
+    let evidence = match same_image_evidence(
         state,
+        allow_rescale,
         (merge_to.mime_type, merge_to_path.as_path(), &merge_to_image),
         (absorbed.mime_type, absorbed_path.as_path(), &absorbed_image),
     ) {
-        format!(
-            "re-encoding reproduces the JXL file byte for byte \
-             (max channel diff {max_diff}, mean {mean_diff:.4})"
-        )
-    } else if max_diff <= MAX_CHANNEL_DIFF && mean_diff <= MAX_MEAN_DIFF {
-        format!("pixels match within the lossy-JXL tolerance (max channel diff {max_diff}, mean {mean_diff:.4})")
-    } else {
-        info!(
-            "Posts {merge_to_id} and {absorbed_id}: skipped — contents are not the same image \
-             (max channel diff {max_diff}, mean {mean_diff:.4}; tolerated up to {MAX_CHANNEL_DIFF} \
-             and {MAX_MEAN_DIFF:.4})"
-        );
-        skipped.increment();
-        return;
+        Ok(evidence) => evidence,
+        Err(reason) => {
+            info!("Posts {merge_to_id} and {absorbed_id}: skipped — {reason}");
+            skipped.increment();
+            return;
+        }
     };
 
     // Keep the higher-resolution file; on equal resolution prefer JXL, then the smaller file.
@@ -1108,212 +1457,15 @@ fn merge_pair_if_duplicate(
                  (kept {kept_mime} content, {kept_pixels} px, {kept_size} B; {evidence})"
             );
             merged.increment();
+            if keep_absorbed_content {
+                carry_phash_to_survivor(state, &mut conn, &merge_to, &absorbed);
+            }
         }
         Err(err) => {
             error!("Failed to merge post {absorbed_id} into post {merge_to_id}: {err}");
             failed.increment();
         }
     }
-}
-
-/// pHash groups with more posts than this are skipped rather than merged. Many posts sharing one
-/// 64-bit hash usually means a low-detail kind of image (blank pages, solid fills, plain text)
-/// whose hashes collide, not reposts of the same picture.
-const MAX_PHASH_GROUP_SIZE: usize = 20;
-
-/// Maximum relative difference between two posts' aspect ratios for them to count as the same
-/// picture. pHash squashes every image to 32×32, so on its own it can't tell a crop or a
-/// stretched copy from the original.
-const ASPECT_RATIO_TOLERANCE: f64 = 0.02;
-
-/// Merges still-image posts that share the exact same pHash.
-///
-/// Meant to run after merge_duplicate_posts. That task only merges verified pairs of equal size; this
-/// one also catches the same picture saved at another resolution or quality. An equal pHash is
-/// strong but not conclusive evidence, so posts are only merged when both are still images with
-/// matching aspect ratios, and groups larger than [`MAX_PHASH_GROUP_SIZE`] are skipped.
-///
-/// Merge policy: in each group the post with the highest resolution survives; on equal
-/// resolution JXL is preferred, then the smaller file, then the lower ID. Every other post in
-/// the group is merged into the survivor via the same logic as the post merge API, including a
-/// merge snapshot for auditing. The survivor keeps its own content file.
-pub fn merge_duplicate_phash_posts(state: &AppState, editor: &mut PostEditor) {
-    input::user_input_loop(state, editor, |state: &AppState, editor: &mut PostEditor| {
-        let post_ids = user_query(state, editor)?;
-        let selected: HashSet<i64> = post_ids.into_iter().collect();
-
-        let _timer = Timer::new("merge_duplicate_phash_posts");
-        let merged = ProgressReporter::new(Level::INFO, "Posts merged", PRINT_INTERVAL);
-        let mismatched = ProgressReporter::new(Level::INFO, "Posts skipped (aspect ratio differs from survivor)", None);
-        let oversized = ProgressReporter::new(Level::INFO, "pHash groups skipped (too many posts)", None);
-        let failed = ProgressReporter::new(Level::WARN, "Merges failed", None);
-
-        let groups = phash_groups(state)?;
-        info!("Examining {} groups of image posts sharing a pHash", groups.len());
-
-        // Merges mutate many shared tables, so groups are processed sequentially.
-        for group in groups {
-            admin::is_cancelled()?;
-            let group: Vec<Post> = group.into_iter().filter(|post| selected.contains(&post.id)).collect();
-            if group.len() < 2 {
-                continue;
-            }
-            if group.len() > MAX_PHASH_GROUP_SIZE {
-                warn!(
-                    "Skipped {} posts sharing pHash {:016x} (first post {}): too many to be copies of one picture",
-                    group.len(),
-                    group[0].phash.unwrap_or_default(),
-                    group[0].id,
-                );
-                oversized.increment();
-                continue;
-            }
-            merge_phash_group(state, group, &merged, &mismatched, &failed)?;
-        }
-
-        if !state.config.delete_source_files {
-            info!(
-                "delete_source_files is disabled, so absorbed posts' files were left on disk. \
-                 Enable it in config.toml for merges to free disk space."
-            );
-        }
-        Ok(())
-    });
-}
-
-/// Returns every still-image post whose pHash is shared with at least one other still image,
-/// grouped by pHash.
-fn phash_groups(state: &AppState) -> AdminResult<Vec<Vec<Post>>> {
-    let mut conn = state.connection_pool.get_blocking()?;
-    let shared_phashes: Vec<Option<i64>> = post::table
-        .select(post::phash)
-        .filter(post::phash.is_not_null())
-        .filter(post::type_.eq(PostType::Image))
-        .group_by(post::phash)
-        .having(count_star().gt(1))
-        .load(&mut conn)?;
-    let shared_phashes: Vec<i64> = shared_phashes.into_iter().flatten().collect();
-
-    let mut groups: Vec<Vec<Post>> = Vec::new();
-    for chunk in shared_phashes.chunks(METADATA_CHUNK_SIZE) {
-        admin::is_cancelled()?;
-
-        let posts: Vec<Post> = post::table
-            .select(Post::as_select())
-            .filter(post::phash.eq_any(chunk))
-            .filter(post::type_.eq(PostType::Image))
-            .order((post::phash, post::id))
-            .load(&mut conn)?;
-        for post in posts {
-            match groups.last_mut() {
-                Some(group) if group[0].phash == post.phash => group.push(post),
-                _ => groups.push(vec![post]),
-            }
-        }
-    }
-    Ok(groups)
-}
-
-/// Merges every post of a pHash `group` into the group's preferred post.
-fn merge_phash_group(
-    state: &AppState,
-    mut group: Vec<Post>,
-    merged: &ProgressReporter,
-    mismatched: &ProgressReporter,
-    failed: &ProgressReporter,
-) -> AdminResult<()> {
-    group.sort_by(phash_merge_preference);
-    let mut group = group.into_iter();
-    let Some(survivor) = group.next() else {
-        return Ok(());
-    };
-
-    for absorbed in group {
-        admin::is_cancelled()?;
-        if !aspect_ratios_match(&survivor, &absorbed) {
-            info!(
-                "Posts {} ({}x{}) and {} ({}x{}): skipped — same pHash but different aspect ratio",
-                survivor.id, survivor.width, survivor.height, absorbed.id, absorbed.width, absorbed.height,
-            );
-            mismatched.increment();
-            continue;
-        }
-        merge_into_phash_survivor(state, survivor.id, &absorbed, merged, failed);
-    }
-    Ok(())
-}
-
-/// Merges `absorbed` into the post `survivor_id`, keeping the survivor's content.
-fn merge_into_phash_survivor(
-    state: &AppState,
-    survivor_id: i64,
-    absorbed: &Post,
-    merged: &ProgressReporter,
-    failed: &ProgressReporter,
-) {
-    let absorbed_id = absorbed.id;
-    let mut conn = match state.connection_pool.get_blocking() {
-        Ok(conn) => conn,
-        Err(err) => {
-            error!(
-                "Cannot merge post {absorbed_id} into post {survivor_id}: could not get a database connection: {err}"
-            );
-            failed.increment();
-            return;
-        }
-    };
-
-    let merge_result: ApiResult<Post> = conn.transaction(|conn| {
-        // Reloaded on every merge: an earlier merge in the same group changed the survivor's
-        // description, and merging from a stale copy would drop what it added.
-        let survivor: Post = post::table.find(survivor_id).select(Post::as_select()).first(conn)?;
-        update::post::merge(conn, &state.config, absorbed, &survivor, false)?;
-        snapshot::post::merge_snapshot(conn, admin::client(), absorbed_id, survivor_id)?;
-        Ok(survivor)
-    });
-    match merge_result {
-        Ok(survivor) => {
-            info!(
-                "Merged post {absorbed_id} ({}, {}x{}, {} B) into post {survivor_id} ({}, {}x{}, {} B)",
-                absorbed.mime_type,
-                absorbed.width,
-                absorbed.height,
-                absorbed.file_size,
-                survivor.mime_type,
-                survivor.width,
-                survivor.height,
-                survivor.file_size,
-            );
-            merged.increment();
-        }
-        Err(err) => {
-            error!("Failed to merge post {absorbed_id} into post {survivor_id}: {err}");
-            failed.increment();
-        }
-    }
-}
-
-/// Orders posts so the one that should survive a pHash merge comes first: highest resolution,
-/// then JXL, then the smaller file, then the lower ID.
-fn phash_merge_preference(a: &Post, b: &Post) -> Ordering {
-    let pixel_count = |post: &Post| i64::from(post.width) * i64::from(post.height);
-    let is_jxl = |post: &Post| post.mime_type == MimeType::Jxl;
-    pixel_count(b)
-        .cmp(&pixel_count(a))
-        .then_with(|| is_jxl(b).cmp(&is_jxl(a)))
-        .then_with(|| a.file_size.cmp(&b.file_size))
-        .then_with(|| a.id.cmp(&b.id))
-}
-
-/// Returns whether two posts' aspect ratios are within [`ASPECT_RATIO_TOLERANCE`] of each other.
-/// Posts with unknown (non-positive) dimensions never match.
-fn aspect_ratios_match(a: &Post, b: &Post) -> bool {
-    if a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0 {
-        return false;
-    }
-    let ratio_a = f64::from(a.width) / f64::from(a.height);
-    let ratio_b = f64::from(b.width) / f64::from(b.height);
-    (ratio_a - ratio_b).abs() <= ASPECT_RATIO_TOLERANCE * ratio_a.max(ratio_b)
 }
 
 /// Decodes a post's generated thumbnail. Thumbnails on disk may predate a thumbnail
@@ -1437,8 +1589,9 @@ fn user_query(state: &AppState, editor: &mut PostEditor) -> AdminResult<Vec<i64>
 #[cfg(test)]
 mod test {
     use super::{
-        MAX_CHANNEL_DIFF, MAX_MEAN_DIFF, aspect_ratios_match, merge_duplicate_phash_posts, merge_duplicate_posts,
-        phash_merge_preference, pixel_difference,
+        COMPARISON_SIZE, MAX_CHANNEL_DIFF, MAX_MEAN_DIFF, MAX_RESCALED_MEAN_DIFF, MAX_TILE_MEAN_DIFF, MIN_RESCALE_SIDE,
+        TILE_GRID, merge_duplicate_phash_posts, merge_duplicate_posts, pixel_difference, same_image_at_different_scale,
+        tile_differences,
     };
     use crate::admin::{self, AdminResult};
     use crate::content::hash::PostHash;
@@ -1447,11 +1600,9 @@ mod test {
     use crate::model::post::Post;
     use crate::schema::{post, post_relation};
     use crate::test::*;
-    use diesel::dsl::exists;
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
-    use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
-    use serial_test::{parallel, serial};
-    use std::cmp::Ordering;
+    use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
+    use serial_test::serial;
 
     const WIDTH: u32 = 8;
     const HEIGHT: u32 = 8;
@@ -1464,54 +1615,8 @@ mod test {
             .first(&mut get_connection()?)?)
     }
 
-    fn variant(base: &Post, id: i64, width: i32, height: i32, mime_type: MimeType, file_size: i64) -> Post {
-        let mut post = base.clone();
-        post.id = id;
-        post.width = width;
-        post.height = height;
-        post.mime_type = mime_type;
-        post.file_size = file_size;
-        post
-    }
-
-    #[test]
-    #[parallel]
-    fn phash_survivor_preference() -> AdminResult<()> {
-        let base = load_post(1)?;
-        let big_png = variant(&base, 10, 2000, 1000, MimeType::Png, 9000);
-        let small_jxl = variant(&base, 11, 1000, 500, MimeType::Jxl, 10);
-        let jxl = variant(&base, 12, 2000, 1000, MimeType::Jxl, 9500);
-        let small_png = variant(&base, 13, 2000, 1000, MimeType::Png, 8000);
-        let small_png_newer = variant(&base, 14, 2000, 1000, MimeType::Png, 8000);
-
-        // Resolution beats format and size.
-        assert_eq!(phash_merge_preference(&big_png, &small_jxl), Ordering::Less);
-        // On equal resolution JXL beats a smaller file.
-        assert_eq!(phash_merge_preference(&jxl, &small_png), Ordering::Less);
-        // Same resolution and format: smaller file, then lower ID.
-        assert_eq!(phash_merge_preference(&small_png, &big_png), Ordering::Less);
-        assert_eq!(phash_merge_preference(&small_png, &small_png_newer), Ordering::Less);
-
-        let mut group = vec![small_png_newer, small_jxl, small_png, big_png, jxl];
-        group.sort_by(phash_merge_preference);
-        let order: Vec<i64> = group.iter().map(|post| post.id).collect();
-        assert_eq!(order, [12, 13, 14, 10, 11]);
-        Ok(())
-    }
-
-    #[test]
-    #[parallel]
-    fn phash_aspect_ratio_guard() -> AdminResult<()> {
-        let base = load_post(1)?;
-        let original = variant(&base, 10, 1920, 1080, MimeType::Png, 1);
-        assert!(aspect_ratios_match(&original, &variant(&base, 11, 1280, 720, MimeType::Png, 1)));
-        // Rounding in a downscale shifts the ratio slightly.
-        assert!(aspect_ratios_match(&original, &variant(&base, 12, 1279, 720, MimeType::Png, 1)));
-        assert!(!aspect_ratios_match(&original, &variant(&base, 13, 1080, 1080, MimeType::Png, 1)));
-        assert!(!aspect_ratios_match(&original, &variant(&base, 14, 0, 0, MimeType::Png, 1)));
-        Ok(())
-    }
-
+    /// The lowest ID must survive with the highest-resolution file, while posts that merely collide
+    /// on the pHash are left alone.
     #[test]
     #[serial]
     fn merge_posts_sharing_phash() -> AdminResult<()> {
@@ -1519,32 +1624,42 @@ mod test {
         let state = get_state();
         let mut conn = get_connection()?;
 
-        // Post 3 (BMP, 11146x7479) is the largest, so it survives. Post 4 becomes a downscaled
-        // copy of it, post 1 (1000x2000) is a different shape, and post 2 is an animation.
+        // Post 3 is an upscaled copy of post 1, and post 4 a recolored one. Post 2 is an animation.
+        for (post_id, size, blue) in [(1, 256, 20), (3, 512, 20), (4, 512, 220)] {
+            let content_path = PostHash::new(&state.config, post_id, None).content_path(MimeType::Png);
+            gradient(size, size, blue).save(content_path).unwrap();
+            diesel::update(post::table.find(post_id))
+                .set((
+                    post::mime_type.eq(MimeType::Png),
+                    post::type_.eq(PostType::Image),
+                    post::width.eq(size as i32),
+                    post::height.eq(size as i32),
+                ))
+                .execute(&mut conn)?;
+        }
         diesel::update(post::table.filter(post::id.eq_any([1, 2, 3, 4])))
             .set(post::phash.eq(PHASH))
             .execute(&mut conn)?;
-        diesel::update(post::table.find(4))
-            .set((post::width.eq(2229), post::height.eq(1496)))
-            .execute(&mut conn)?;
-        let survivor = load_post(3)?;
-        let absorbed_description = load_post(4)?.description;
+        diesel::delete(post_relation::table).execute(&mut conn)?;
+        let absorbed = load_post(3)?;
 
         merge_duplicate_phash_posts(&state, &mut admin::mock_editor());
 
-        let post_exists = |post_id: i64| -> AdminResult<bool> {
-            Ok(diesel::select(exists(post::table.find(post_id))).first(&mut get_connection()?)?)
-        };
-        assert!(post_exists(1)?, "post with a different aspect ratio must not be merged");
-        assert!(post_exists(2)?, "animations must not be merged");
-        assert!(post_exists(3)?, "highest-resolution post must survive");
-        assert!(!post_exists(4)?, "downscaled copy must be merged");
+        let remaining: Vec<i64> = post::table
+            .select(post::id)
+            .filter(post::id.eq_any([1, 2, 3, 4]))
+            .order(post::id)
+            .load(&mut conn)?;
+        assert_eq!(remaining, [1, 2, 4], "only the copy at another resolution must be absorbed");
 
-        let merged = load_post(3)?;
-        assert_eq!(merged.mime_type, survivor.mime_type);
-        assert_eq!(merged.checksum, survivor.checksum);
-        assert_eq!(merged.width, survivor.width);
-        assert!(merged.description.contains(&*absorbed_description));
+        let survivor = load_post(1)?;
+        assert_eq!((survivor.width, survivor.height), (512, 512), "highest-resolution content must be kept");
+        assert_eq!(survivor.checksum, absorbed.checksum);
+        assert_eq!(survivor.phash, Some(PHASH));
+        assert!(survivor.description.contains(&*absorbed.description));
+        let content_path = PostHash::new(&state.config, 1, None).content_path(MimeType::Png);
+        let content = decode::image(&state.config, &content_path, MimeType::Png)?;
+        assert_eq!((content.width(), content.height()), (512, 512));
 
         reset_database();
         Ok(())
@@ -1651,5 +1766,92 @@ mod test {
         let (max_diff, mean_diff) = pixel_difference(&flat([0, 0, 0, 0]), &flat([4, 4, 4, 4]));
         assert!(max_diff <= MAX_CHANNEL_DIFF);
         assert!(mean_diff > MAX_MEAN_DIFF, "mean {mean_diff} should exceed {MAX_MEAN_DIFF}");
+    }
+
+    #[test]
+    fn identical_images_have_no_tile_difference() {
+        let image = flat([12, 34, 56, 255]);
+        assert_eq!(tile_differences(&image, &image), (0.0, 0.0));
+    }
+
+    /// Alpha is deliberately left out of the tile averages, so a difference confined to it
+    /// doesn't register here — [`pixel_difference`] is what covers that channel.
+    #[test]
+    fn tile_differences_average_the_color_channels_only() {
+        // One tile per pixel, so every tile of the grid is occupied and the mean isn't diluted
+        // by empty ones.
+        let tiled = |pixel: [u8; 4]| RgbaImage::from_pixel(TILE_GRID, TILE_GRID, Rgba(pixel));
+        assert_eq!(tile_differences(&tiled([0, 0, 0, 255]), &tiled([9, 9, 9, 255])), (9.0, 9.0));
+        assert_eq!(tile_differences(&tiled([0, 0, 0, 255]), &tiled([0, 0, 0, 0])), (0.0, 0.0));
+    }
+
+    /// A smooth gradient, which survives resampling to any size largely intact.
+    fn gradient(width: u32, height: u32, blue: u8) -> DynamicImage {
+        DynamicImage::ImageRgba8(RgbaImage::from_fn(width, height, |x, y| {
+            let red = (x * 255 / (width - 1)) as u8;
+            let green = (y * 255 / (height - 1)) as u8;
+            Rgba([red, green, blue, 255])
+        }))
+    }
+
+    /// The same gradient painted over with a white square covering 1/256 of the frame, which is
+    /// one tile of the comparison grid.
+    fn gradient_with_patch(width: u32, height: u32, blue: u8) -> DynamicImage {
+        let mut image = gradient(width, height, blue).to_rgba8();
+        let patch = width / TILE_GRID;
+        for y in 0..patch {
+            for x in 0..patch {
+                image.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        DynamicImage::ImageRgba8(image)
+    }
+
+    #[test]
+    fn the_same_image_at_two_resolutions_matches() {
+        let evidence = same_image_at_different_scale(&gradient(512, 512, 128), &gradient(256, 256, 128));
+        assert!(evidence.is_ok(), "should have matched, got {evidence:?}");
+    }
+
+    /// pHash is computed on luma and a recolour can leave it untouched, so a pair like this
+    /// reaches the comparison looking like a duplicate. The tile averages are what reject it:
+    /// a shift applied to every pixel of a tile is exactly what a tile average preserves.
+    #[test]
+    fn a_recolored_copy_is_rejected() {
+        let (left, right) = (gradient(512, 512, 20), gradient(256, 256, 220));
+        let (_, tile_mean_diff) = tile_differences(&rescale(&left), &rescale(&right));
+        assert!(tile_mean_diff > MAX_TILE_MEAN_DIFF, "tile mean {tile_mean_diff} should exceed the bound");
+        assert!(same_image_at_different_scale(&left, &right).is_err());
+    }
+
+    /// An edit confined to one tile barely moves either average taken over the whole frame, so
+    /// the worst-tile bound is the only thing standing between it and a merge.
+    #[test]
+    fn a_local_edit_is_rejected_by_the_worst_tile() {
+        let (left, right) = (gradient_with_patch(512, 512, 128), gradient(256, 256, 128));
+        let (_, mean_diff) = pixel_difference(&rescale(&left), &rescale(&right));
+        assert!(mean_diff <= MAX_RESCALED_MEAN_DIFF, "mean {mean_diff} should have been within the bound");
+        assert!(same_image_at_different_scale(&left, &right).is_err());
+    }
+
+    #[test]
+    fn a_crop_is_rejected_on_aspect_ratio() {
+        assert!(same_image_at_different_scale(&gradient(512, 512, 128), &gradient(512, 384, 128)).is_err());
+    }
+
+    /// Two thumbnails of unrelated images can survive the tolerances once there is little detail
+    /// left to disagree about, so anything this small is refused rather than guessed at.
+    #[test]
+    fn images_below_the_minimum_side_are_rejected() {
+        let small = MIN_RESCALE_SIDE - 1;
+        assert!(same_image_at_different_scale(&gradient(96, 96, 128), &gradient(small, small, 128)).is_err());
+    }
+
+    /// The same resample the comparison performs, so a test can measure what the bounds it is
+    /// not exercising would have said.
+    fn rescale(image: &DynamicImage) -> RgbaImage {
+        image
+            .resize_exact(COMPARISON_SIZE, COMPARISON_SIZE, image::imageops::FilterType::Lanczos3)
+            .to_rgba8()
     }
 }
