@@ -1,6 +1,6 @@
 use crate::api::error::{ApiError, ApiResult};
 use crate::config::Config;
-use crate::content::{self, ffmpeg, flash};
+use crate::content::{self, ffmpeg, flash, pdf};
 use crate::model::enums::{MimeType, PostType};
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage};
@@ -94,6 +94,7 @@ pub fn representative_image(config: &Config, file_path: &Path, mime_type: MimeTy
         PostType::Image | PostType::Animation => image(config, file_path, mime_type),
         PostType::Video => ffmpeg_frame(file_path, PostType::Video).and_then(|frame| frame.ok_or(ApiError::EmptyVideo)),
         PostType::Flash => flash_image(config, file_path).and_then(|frame| frame.ok_or(ApiError::EmptySwf)),
+        PostType::Document => pdf::preview_image(file_path),
     }
 }
 
@@ -203,7 +204,7 @@ static FFMPEG_TIMEOUT: LazyLock<Duration> =
 fn ffmpeg_frame(path: &Path, post_type: PostType) -> ApiResult<Option<DynamicImage>> {
     let (filter, channels) = match post_type {
         PostType::Image | PostType::Animation => ("format=rgba", 4),
-        PostType::Video | PostType::Flash => ("thumbnail,format=rgb24", 3),
+        PostType::Video | PostType::Flash | PostType::Document => ("thumbnail,format=rgb24", 3),
     };
 
     let description = format!("extracting a frame from {}", path.display());

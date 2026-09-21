@@ -10,7 +10,7 @@ If you're interested in contributing, see the [development guide](docs/DEV.md).
 
 ## Features
 
-- Post content: images (JPG, PNG, BMP, GIF, WEBP, **JXL**) and videos (MP4, MOV, WEBM), Flash animations
+- Post content: images (JPG, PNG, BMP, GIF, WEBP, **JXL**), videos (MP4, MOV, WEBM), Flash animations, and documents (PDF)
 - Native JPEG XL encode/decode with JXL thumbnail support
 - **Animated WebP detection** — animated WebP files are correctly classified as `type:animation` instead of `type:image`
 - **On-upload transcoding** — GIF animations → animated WebP or AV1 MP4 (whichever is smaller); static images → JXL (optional, gated by config)

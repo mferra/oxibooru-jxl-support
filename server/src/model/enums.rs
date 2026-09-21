@@ -66,6 +66,7 @@ pub enum PostType {
     Animation,
     Video,
     Flash,
+    Document,
 }
 
 impl From<MimeType> for PostType {
@@ -75,6 +76,7 @@ impl From<MimeType> for PostType {
             MimeType::Gif => Self::Animation,
             MimeType::Mp4 | MimeType::Mov | MimeType::Webm => Self::Video,
             MimeType::Swf => Self::Flash,
+            MimeType::Pdf => Self::Document,
         }
     }
 }
@@ -117,8 +119,12 @@ pub enum MimeType {
     Swf,
     #[serde(rename = "image/avif")]
     Avif,
+    // These values are stored in the database. Upstream numbers them the other way around (PDF is
+    // 10, JXL is 11), but this fork already had JXL posts stored as 10 before PDF was added.
     #[serde(rename = "image/jxl")]
-    Jxl,
+    Jxl = 10,
+    #[serde(rename = "application/pdf")]
+    Pdf = 11,
 }
 
 impl MimeType {
@@ -137,6 +143,7 @@ impl MimeType {
             "webm" => Ok(Self::Webm),
             "webp" => Ok(Self::Webp),
             "swf" => Ok(Self::Swf),
+            "pdf" => Ok(Self::Pdf),
             _ => Err(ParseExtensionError(extension.into())),
         }
     }
@@ -162,6 +169,7 @@ impl MimeType {
             Self::Mov => "mov",
             Self::Webm => "webm",
             Self::Swf => "swf",
+            Self::Pdf => "pdf",
         }
     }
 
@@ -176,7 +184,13 @@ impl MimeType {
             MimeType::Jpeg => Some(ImageFormat::Jpeg),
             MimeType::Png => Some(ImageFormat::Png),
             MimeType::Webp => Some(ImageFormat::WebP),
-            MimeType::Avif | MimeType::Jxl | MimeType::Mov | MimeType::Mp4 | MimeType::Webm | MimeType::Swf => None,
+            MimeType::Avif
+            | MimeType::Jxl
+            | MimeType::Mov
+            | MimeType::Mp4
+            | MimeType::Pdf
+            | MimeType::Webm
+            | MimeType::Swf => None,
         }
     }
 
@@ -192,6 +206,7 @@ impl FromStr for MimeType {
         let content_type = s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase();
         match content_type.as_str() {
             "application/x-shockwave-flash" | "application/vnd.adobe.flash.movie" => Ok(MimeType::Swf),
+            "application/pdf" => Ok(MimeType::Pdf),
             "image/avif" => Ok(MimeType::Avif),
             "image/bmp" => Ok(MimeType::Bmp),
             "image/jxl" => Ok(MimeType::Jxl),
@@ -563,5 +578,15 @@ mod test {
         assert!(UserRank::Administrator > UserRank::Moderator);
         assert_eq!(UserRank::Regular, UserRank::Regular);
         assert_ne!(UserRank::Regular, UserRank::Moderator);
+    }
+
+    /// These values are stored in the database, so existing ones must never change.
+    #[test]
+    fn stored_values_are_stable() {
+        assert_eq!(MimeType::Avif as i16, 9);
+        assert_eq!(MimeType::Jxl as i16, 10);
+        assert_eq!(MimeType::Pdf as i16, 11);
+        assert_eq!(PostType::Flash as i16, 3);
+        assert_eq!(PostType::Document as i16, 4);
     }
 }

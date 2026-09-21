@@ -12,7 +12,7 @@
                 </header>
                 <% if (post.type === 'video') { %>
                     <video controls preload='metadata' src='<%- post.contentUrl %>'></video>
-                <% } else if (post.type === 'flash') { %>
+                <% } else if (post.type === 'flash' || post.type === 'document') { %>
                     <a href='<%= ctx.getPostUrl(post.id, ctx.parameters) %>'><%= ctx.makeThumbnail(post.thumbnailUrl) %></a>
                 <% } else { %>
                     <a href='<%= ctx.getPostUrl(post.id, ctx.parameters) %>'><img alt='Post #<%- post.id %>' loading='lazy' src='<%- post.contentUrl %>'/></a>

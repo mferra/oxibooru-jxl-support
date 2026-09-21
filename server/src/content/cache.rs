@@ -99,7 +99,7 @@ pub fn compute_properties_no_cache(ctx: &Context, token: UploadToken) -> ApiResu
     };
 
     let has_sound = match post_type {
-        PostType::Image | PostType::Animation => false,
+        PostType::Image | PostType::Animation | PostType::Document => false,
         PostType::Video => decode::video_has_audio(&temp_path),
         PostType::Flash => decode::swf_has_audio(&temp_path)?,
     };
@@ -209,5 +209,46 @@ fn maybe_transcode(
         // No transcoding: compute checksums of the original file.
         let (checksum, md5_checksum) = content::map_read_result(hash::compute_checksums(&temp_path))?;
         Ok((token, mime_type, post_type, original_size, checksum, md5_checksum))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::auth::Client;
+    use crate::config;
+    use crate::model::enums::UserRank;
+    use crate::test::{get_state, media_path};
+    use serial_test::parallel;
+    use std::sync::Arc;
+
+    #[test]
+    #[parallel]
+    fn documents_are_stored_untouched() -> ApiResult<()> {
+        let mut state = get_state();
+        let mut config = config::test_config(None);
+        config.data_dir = state.config.data_dir.clone();
+        config.transcoding.enabled = true;
+        state.config = Arc::new(config);
+        let Ctx(ctx, _) = state.make_context(Client::new(None, UserRank::Administrator));
+
+        let contents = std::fs::read(media_path("document.pdf"))?;
+        assert_eq!(decode::infer_mime_type(&contents)?, MimeType::Pdf);
+
+        let token = UploadToken::new(MimeType::Pdf);
+        let temp_path = token.path(&ctx.config);
+        filesystem::create_parent_directories(&temp_path)?;
+        std::fs::write(&temp_path, &contents)?;
+
+        let properties = compute_properties_no_cache(&ctx, token)?;
+        assert_eq!(properties.post_type, PostType::Document);
+        assert_eq!(properties.mime_type, MimeType::Pdf);
+        assert_eq!((properties.width, properties.height), (600, 800));
+        assert_eq!(properties.file_size, contents.len() as i64);
+        assert!(properties.thumbnail.width() > 0);
+        assert_eq!(std::fs::read(&temp_path)?, contents, "PDFs are never converted");
+
+        std::fs::remove_file(&temp_path)?;
+        Ok(())
     }
 }

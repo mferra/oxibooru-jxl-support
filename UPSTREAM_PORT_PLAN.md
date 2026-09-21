@@ -179,7 +179,7 @@ lists what has been taken.
 |---|---|
 | `846b656c` `d9107f2c` `81287297` `2ee0b375` `de6b69ed` `e49e3f65` `698ca3ff` `c616fd1c` `9cc21ee7` `e8d13f3f` `b9453912` `1fadaee0` `2c00f3c2` `c655b70c` `4740805f` `8e36712a` `e8d6c4a5` `f72a108b` `fc365f13` `75ec1b14` `571790bb` | Already ported in round 1 (items 1–8) or equivalent fix already on `main` |
 | `f6c83a24` `4140ad2b` `8c6f4607` `70f6865b` `9ca69382` `bc53c4bc` `24dc009a` `90832f46` | `ffmpeg-sidecar` fixes; `main` dropped the sidecar for its own `content::ffmpeg` (timeouts, reaping, stdout draining) |
-| `3d734b84` `37f7111c` `7f024d08` `99c018ff` `eea86886` `7b57f9c1` `c8eb8c25` `88ae0907` `78439da8` `cb20cc83` `7d3d38f5` `d232f50c` `83249cf3` `2f242b31` `3893b708` `4c77ab4c` `ae9767d8` `aee5d1bf` `587f034c` `0e9a7da0` `24c9fdff` | PDF / `Document` post type — decided not to port for now (new `hayro` deps, new post type) |
+| `3d734b84` `37f7111c` `7f024d08` `99c018ff` `eea86886` `7b57f9c1` `c8eb8c25` `88ae0907` `78439da8` `cb20cc83` `7d3d38f5` `d232f50c` `83249cf3` `2f242b31` `3893b708` `4c77ab4c` `ae9767d8` `aee5d1bf` `587f034c` `0e9a7da0` `24c9fdff` | PDF / `Document` post type — skipped in round 2, ported later, see "PDF support" below |
 | `3db55f0c` `738983c7` `abfbbb3b` | Upstream JPEG XL decoding through the `jxl` crate; `main` keeps jxl-oxide (decode) + libjxl (encode) |
 | `5ab9b5fd` `b3106342` | Merge/version bump, empty test fix |
 | `9ceb2cd1` `8ca37c38` | Empty after conflict resolution (`main` already had the result) |
@@ -260,3 +260,24 @@ fixes that touch these:
 (heaviest — JXL/pHash core), `api/post.rs`, `admin/post.rs`, `admin/mod.rs`,
 `model/enums.rs`, `config.rs`, `search/post.rs`, `resource/post.rs`,
 `update/post.rs`, `Cargo.toml`/`Cargo.lock`, `Dockerfile`, `docker-compose.yml`.
+
+## PDF support (2026-12-22, branch `pdf-support`)
+
+Ported as one change from upstream's merge `938d3463` (the 20 commits between `3d734b84`
+and `24c9fdff`), plus the docs commit `0e9a7da0`. Differences from upstream:
+
+- **`MimeType` numbering**: these numbers are stored in the database. Upstream has PDF = 10
+  and JXL = 11; this fork already stores JXL as 10, so PDF is 11 here. **Never take
+  upstream's order for this enum**: existing JXL posts would turn into PDFs. The
+  `stored_values_are_stable` test guards it.
+- `PostType::from(MimeType)` is kept and maps PDF to `Document`, so PDFs are left out of JXL
+  conversion, on-upload transcoding and the pHash merge tasks.
+- The preview is at least 1 px on each side; upstream rounds very thin pages down to 0.
+- The related-posts view and the pool reader show the thumbnail of a PDF, linked to its post.
+
+No Content-Security-Policy was added for PDFs. A PDF with open actions, JavaScript, form
+submission and an external image made no outside request in Chromium or Firefox, with or
+without the header. `hayro` has no network code. Links inside a PDF still work when clicked.
+
+Known limits: rendering has no timeout (FFmpeg has one), and a build without PDF support
+can't read PDF posts, so delete them before going back to one.

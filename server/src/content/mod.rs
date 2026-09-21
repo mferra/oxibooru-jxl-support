@@ -16,6 +16,7 @@ pub mod encode;
 pub mod ffmpeg;
 mod flash;
 pub mod hash;
+mod pdf;
 pub mod signature;
 pub mod thumbnail;
 pub mod transcode;
