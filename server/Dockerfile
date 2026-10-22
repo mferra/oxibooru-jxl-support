@@ -70,6 +70,7 @@ RUN mkdir -p /data
 RUN apk add --no-cache \
   build-base gcc g++ musl-dev linux-headers \
   libgcc libstdc++ cmake ninja pkgconf perl binutils
+RUN apk add --no-cache --upgrade ca-certificates-bundle
 
 COPY --from=planner /opt/app/recipe.json recipe.json
 
