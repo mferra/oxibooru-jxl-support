@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use server_macros::non_nullable_options;
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::sync::Arc;
 use strum::EnumString;
 use utoipa::ToSchema;
@@ -232,9 +231,9 @@ impl PostInfo {
 
         let f = Batcher::new(fields, posts.len());
         let mut owners = f.exec(Field::User, || get_owners(conn, &ctx.config, &posts))?;
-        let Ok(mut content_urls) = f.exec(Field::ContentUrl, || Ok::<_, Infallible>(get_content_urls(&ctx.config, &posts)));
+        let Ok(mut content_urls) = f.exec(Field::ContentUrl, || Ok::<_, !>(get_content_urls(&ctx.config, &posts)));
         let Ok(mut thumbnail_urls) =
-            f.exec(Field::ThumbnailUrl, || Ok::<_, Infallible>(get_thumbnail_urls(&ctx.config, &posts)));
+            f.exec(Field::ThumbnailUrl, || Ok::<_, !>(get_thumbnail_urls(&ctx.config, &posts)));
         let mut tags = f.exec(Field::Tags, || get_tags(conn, &posts))?;
         let mut comments = f.exec(Field::Comments, || get_comments(conn, ctx, &posts))?;
         let mut relations = f.exec(Field::Relations, || get_relations(conn, ctx, &posts))?;
@@ -438,7 +437,7 @@ fn get_comments(conn: &mut PgConnection, ctx: &Context, posts: &[Post]) -> Query
                         creation_time: Some(comment.creation_time),
                         last_edit_time: Some(comment.last_edit_time),
                         score: Some(score),
-                        own_score: Some(own_scores.get(&id).copied().map(Rating::from).unwrap_or_default()),
+                        own_score: Some(own_scores.get(&id).copied().map_or_default(Rating::from)),
                     }
                 })
                 .collect()
@@ -535,7 +534,7 @@ fn get_own_scores(conn: &mut PgConnection, client: Client, posts: &[Post]) -> Qu
             .map(|own_scores| {
                 resource::order_as_padded(own_scores, posts, |score| score.post_id)
                     .into_iter()
-                    .map(|client_score| client_score.map(|score| Rating::from(score.score)).unwrap_or_default())
+                    .map(|client_score| client_score.map_or_default(|score| Rating::from(score.score)))
                     .collect()
             })
     } else {

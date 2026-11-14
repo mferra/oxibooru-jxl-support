@@ -109,7 +109,7 @@ impl Deref for SmallString {
 }
 
 impl FromStr for SmallString {
-    type Err = core::convert::Infallible;
+    type Err = !;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         CompactString::from_str(s).map(Self)
     }
