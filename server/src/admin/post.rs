@@ -12,11 +12,13 @@ use crate::content::{decode, hash, signature, thumbnail};
 use crate::extract::Ctx;
 use crate::filesystem;
 use crate::model::enums::{MimeType, PostType};
-use crate::model::post::{CompressedSignature, NewPostSignature, Post};
-use crate::schema::{database_statistics, post, post_relation, post_signature};
+use crate::model::post::{CompressedSignature, NewPostSignature, Post, PostTag};
+use crate::schema::{database_statistics, post, post_relation, post_signature, post_tag};
 use crate::search::Builder;
 use crate::search::post::{QueryBuilder, Token};
+use crate::snapshot::post::SnapshotData;
 use crate::time::{DateTime, Timer};
+use crate::update::tag::FetchMode;
 use crate::{admin, snapshot, update};
 use diesel::dsl::exists;
 use diesel::{
@@ -162,6 +164,86 @@ fn regenerate_thumbnails_impl(state: &AppState, editor: &mut PostEditor, force: 
         })?;
         Ok(())
     });
+}
+
+/// Adds the tags implied by the existing tags of posts.
+pub fn apply_implications(state: &AppState, editor: &mut PostEditor) {
+    let ctx = state.clone().make_context(admin::client());
+
+    input::user_input_loop(state, editor, |state: &AppState, editor: &mut PostEditor| {
+        let post_ids = user_query(state, editor)?;
+
+        let _timer = Timer::new("apply_implications");
+        let progress = ProgressReporter::new(Level::INFO, "Posts processed", PRINT_INTERVAL);
+        post_ids
+            .into_par_iter()
+            .try_for_each(|post_id| apply_implications_in_parallel(&ctx, post_id, &progress))
+    });
+}
+
+/// Applies tags to posts implied by their existing tags. Designed to operate in a parallel iterator.
+fn apply_implications_in_parallel(
+    Ctx(ctx, connection_pool): &Ctx,
+    post_id: i64,
+    progress: &ProgressReporter,
+) -> AdminResult<()> {
+    admin::is_cancelled()?;
+
+    let mut conn = connection_pool.get_blocking()?;
+    let result = conn.transaction(|conn| -> ApiResult<()> {
+        let Some(old_post): Option<Post> = post::table.find(post_id).first(conn).optional()? else {
+            return Ok(()); // Post must have been deleted after starting task, skip
+        };
+
+        let current_tag_ids: Vec<i64> = post_tag::table
+            .select(post_tag::tag_id)
+            .filter(post_tag::post_id.eq(post_id))
+            .load(conn)?;
+        let current_tag_ids: HashSet<i64> = current_tag_ids.into_iter().collect();
+        let old_snapshot_data = SnapshotData::retrieve(conn, old_post)?;
+
+        let (tag_ids, tag_names) =
+            update::tag::get_or_create_tags(conn, ctx, old_snapshot_data.tags.clone(), FetchMode::Deep)?;
+        let mut missing_tags: Vec<_> = tag_ids
+            .into_iter()
+            .filter(|tag_id| !current_tag_ids.contains(tag_id))
+            .map(|tag_id| PostTag { post_id, tag_id })
+            .collect();
+        if missing_tags.is_empty() {
+            return Ok(());
+        }
+
+        // Statistics triggers hold locks on tag rows in insertion order,
+        // so we use a consistent order to prevent deadlocks
+        missing_tags.sort_unstable_by_key(|post_tag| post_tag.tag_id);
+        missing_tags
+            .insert_into(post_tag::table)
+            .on_conflict_do_nothing()
+            .execute(conn)?;
+        diesel::update(post::table.find(post_id))
+            .set(post::last_edit_time.eq(DateTime::now()))
+            .execute(conn)?;
+
+        let new_snapshot_data = SnapshotData {
+            safety: old_snapshot_data.safety,
+            tags: tag_names,
+            checksum: old_snapshot_data.checksum,
+            flags: old_snapshot_data.flags,
+            source: old_snapshot_data.source.clone(),
+            description: old_snapshot_data.description.clone(),
+            relations: old_snapshot_data.relations.clone(),
+            notes: old_snapshot_data.notes.clone(),
+            featured: old_snapshot_data.featured,
+        };
+        snapshot::post::modification_snapshot(conn, ctx.client, post_id, old_snapshot_data, new_snapshot_data)
+    });
+
+    if let Err(err) = result {
+        error!("Cannot update tags for post {post_id}. Reason: {err}");
+    } else {
+        progress.increment();
+    }
+    Ok(())
 }
 
 /// Checks content integrity for post with id `post_id`. Designed to operate in a parallel iterator.

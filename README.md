@@ -324,6 +324,7 @@ For cron/CI use, pass the task name directly to run it once, non-interactively, 
 | `convert_posts_to_jxl`  | Re-encode static image posts as JXL and regenerate thumbnails   |
 | `calculate_phash`       | Compute perceptual hash for posts that don't have one yet       |
 | `recalculate_phash_total` | Recompute the perceptual hash of every post, including hashed ones |
+| `apply_post_tag_implications` | Add the tags implied by each post's existing tags          |
 | `merge_duplicate_posts` | Merge related posts that hold the same image                    |
 | `merge_duplicate_phash_posts` | Merge posts that share a pHash and hold the same image, including copies at a different resolution |
 

@@ -53,7 +53,7 @@ pub fn reset_filenames_impl(state: &AppState) -> AdminResult<()> {
             let new_path = PostHash::new(&state.config, post_id, None).generated_thumbnail_path();
             if path != new_path {
                 if let Err(err) = filesystem::move_file(path, &new_path) {
-                    error!("Could not move {} to {} for reason: {err}", path.display(), new_path.display());
+                    error!("Could not move {} to {}. Reason: {err}", path.display(), new_path.display());
                 }
                 progress.increment();
             }
@@ -78,7 +78,7 @@ pub fn reset_filenames_impl(state: &AppState) -> AdminResult<()> {
             let new_path = PostHash::new(&state.config, post_id, None).custom_thumbnail_path();
             if path != new_path {
                 if let Err(err) = filesystem::move_file(path, &new_path) {
-                    error!("Could not move {} to {} for reason: {err}", path.display(), new_path.display());
+                    error!("Could not move {} to {}. Reason: {err}", path.display(), new_path.display());
                 }
                 progress.increment();
             }
@@ -116,7 +116,7 @@ pub fn reset_filenames_impl(state: &AppState) -> AdminResult<()> {
 
             if path != new_path {
                 if let Err(err) = filesystem::move_file(path, &new_path) {
-                    error!("Could not move {} to {} for reason: {err}", path.display(), new_path.display());
+                    error!("Could not move {} to {}. Reason: {err}", path.display(), new_path.display());
                 }
                 progress.increment();
             }
