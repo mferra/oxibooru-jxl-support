@@ -1604,7 +1604,7 @@ mod test {
         assert_ne!(new_post.checksum, post.checksum);
         assert_ne!(new_post.checksum_md5, post.checksum_md5);
         assert_eq!(new_post.flags, post.flags);
-        assert_ne!(new_post.source, post.source);
+        assert_eq!(&*new_post.source, "starry_night.png\ngif.gif");
         assert_eq!(new_post.description, post.description);
         assert_eq!(new_post.creation_time, post.creation_time);
         assert!(new_post.last_edit_time > post.last_edit_time);

@@ -293,6 +293,11 @@ pub fn merge(
         .set(post::description.eq(merged_description.trim()))
         .execute(conn)?;
 
+    // Merge sources
+    diesel::update(post::table.find(merge_to_id))
+        .set(post::source.eq(merge_sources(&merge_to_post.source, &absorbed_post.source)))
+        .execute(conn)?;
+
     // If replacing content, update post signature. This needs to be done before deletion because post signatures cascade
     if replace_content {
         let (signature, indexes): (CompressedSignature, SignatureIndexes) = post_signature::table
@@ -320,7 +325,6 @@ pub fn merge(
                 post::checksum.eq(&absorbed_post.checksum),
                 post::checksum_md5.eq(&absorbed_post.checksum_md5),
                 post::flags.eq(absorbed_post.flags),
-                post::source.eq(&absorbed_post.source),
                 post::generated_thumbnail_size.eq(absorbed_post.generated_thumbnail_size),
                 post::custom_thumbnail_size.eq(absorbed_post.custom_thumbnail_size),
             ))
@@ -337,6 +341,18 @@ pub fn merge(
     }
     last_edit_time(conn, merge_to_id)?;
     Ok(())
+}
+
+/// Combines the sources of two posts, of which there can be several per post, one per line.
+/// Those of `merge_to` come first, followed by any of `absorbed` it doesn't already have.
+fn merge_sources(merge_to: &str, absorbed: &str) -> String {
+    let mut sources: Vec<&str> = Vec::new();
+    for source in merge_to.lines().chain(absorbed.lines()).map(str::trim) {
+        if !source.is_empty() && !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    sources.join("\n")
 }
 
 /// Recomputes and stores the perceptual hash for a post, overwriting any existing value.
@@ -440,4 +456,19 @@ pub fn convert_to_jxl(config: &Config, conn: &mut PgConnection, post_id: i64) ->
         warn!("Post {post_id}: converted but thumbnail regeneration failed: {err}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::merge_sources;
+
+    #[test]
+    fn merging_sources() {
+        assert_eq!(merge_sources("", ""), "");
+        assert_eq!(merge_sources("a", ""), "a");
+        assert_eq!(merge_sources("", "b"), "b");
+        assert_eq!(merge_sources("a", "a"), "a");
+        assert_eq!(merge_sources("b\na", "a\nc"), "b\na\nc");
+        assert_eq!(merge_sources("a\r\n\n b ", "b\nc\n"), "a\nb\nc");
+    }
 }
