@@ -224,9 +224,13 @@ Every post now carries a 64-bit DCT-based perceptual hash. Similar-looking image
 
 1. The uploaded image is resized to 32×32 grayscale.
 2. A 2D DCT is applied and the top-left 8×8 coefficient block is extracted (64 values).
-3. Each of the 64 bits is set to 1 if its DCT coefficient is above the mean.
+3. Each bit is set to 1 if its DCT coefficient is above the median. The first coefficient (average brightness) is left out, so its bit is always 0.
 
-The resulting `i64` is stored in the `post.phash` column (nullable; NULL for pre-existing posts until `calculate_phash` is run). There is **no uniqueness constraint** — the same image in different formats will produce the same hash value, which is intentional.
+> **Upgrading:** hashes computed before 2026-12-22 used the mean of all 64 values, which gave most
+> bright images (screenshots, documents) the same few hashes. They can't be compared with new ones,
+> so run `recalculate_phash_total` once after upgrading.
+
+The resulting `i64` is stored in the `post.phash` column (nullable; NULL for pre-existing posts until `calculate_phash` is run). There is **no uniqueness constraint** — the same image in different formats will usually produce the same hash value, which is intentional.
 
 For video and animation posts the hash is computed from the representative frame (same frame used for thumbnails and reverse-search signatures).
 
@@ -425,8 +429,10 @@ Pairs that fail are logged with the measurements and left untouched, as are:
 - pairs where the smaller image is under 64px on its shortest side, which is too little detail to judge.
 
 Merge policy is the same as `merge_duplicate_posts`: the **lower post ID survives**, and the
-**higher-resolution content file is kept** (JXL preferred at equal resolution, then the smaller
-file). Tags, sources, pools, scores, favorites, comments, notes, descriptions, and relations are merged
+**higher-resolution content file is kept**. At equal resolution the surviving post keeps its own
+file, so a recompressed copy never replaces it. The exception is when nothing is lost (identical
+pixels, or re-encoding reproduces the JXL file): then JXL is preferred, and after that the smaller
+file. Tags, sources, pools, scores, favorites, comments, notes, descriptions, and relations are merged
 into the surviving post, which also takes the most restrictive safety of the two. A merge snapshot is
 recorded for auditing.
 The surviving post's pHash is updated when it ends up holding the other post's file.

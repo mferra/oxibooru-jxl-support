@@ -924,8 +924,9 @@ fn relate_duplicate_posts(conn: &mut PgConnection, post_id: i64, duplicate_id: i
 /// grounds a merge was accepted on are named in its log line.
 ///
 /// Merge policy: the post with the lower ID survives, and the higher-resolution content
-/// file is kept — with JXL preferred on equal resolution, and the smaller file preferred
-/// when the formats match too. Tags, pools, scores, favorites, features,
+/// file is kept. On equal resolution the surviving post keeps its own file, unless both files
+/// are interchangeable (identical pixels, or one is what the converter makes out of the
+/// other): then JXL is preferred, and the smaller file when the formats match too. Tags, pools, scores, favorites, features,
 /// comments, descriptions, and relations are merged into the surviving post via the
 /// same logic as the post merge API, including a merge snapshot for auditing.
 pub fn merge_duplicate_posts(state: &AppState, editor: &mut PostEditor) {
@@ -1346,7 +1347,7 @@ fn same_image_evidence(
     allow_rescale: bool,
     left: (MimeType, &Path, &DynamicImage),
     right: (MimeType, &Path, &DynamicImage),
-) -> Result<String, String> {
+) -> Result<Evidence, String> {
     let (left_image, right_image) = (left.2, right.2);
     if left_image.dimensions() != right_image.dimensions() {
         if !allow_rescale {
@@ -1356,7 +1357,7 @@ fn same_image_evidence(
                 "contents differ in size ({left_width}x{left_height} vs {right_width}x{right_height})"
             ));
         }
-        return same_image_at_different_scale(left_image, right_image);
+        return same_image_at_different_scale(left_image, right_image).map(Evidence::similar);
     }
 
     // Scoped so the two RGBA copies are freed before the re-encode below, which needs a
@@ -1368,16 +1369,16 @@ fn same_image_evidence(
     };
 
     if max_diff == 0 {
-        Ok(String::from("pixels are identical"))
+        Ok(Evidence::interchangeable(String::from("pixels are identical")))
     } else if reencodes_to_jxl_file(state, left, right) {
-        Ok(format!(
+        Ok(Evidence::interchangeable(format!(
             "re-encoding reproduces the JXL file byte for byte \
              (max channel diff {max_diff}, mean {mean_diff:.4})"
-        ))
+        )))
     } else if max_diff <= MAX_CHANNEL_DIFF && mean_diff <= MAX_MEAN_DIFF {
-        Ok(format!(
+        Ok(Evidence::similar(format!(
             "pixels match within the lossy-JXL tolerance (max channel diff {max_diff}, mean {mean_diff:.4})"
-        ))
+        )))
     } else {
         Err(format!(
             "contents are not the same image (max channel diff {max_diff}, mean {mean_diff:.4}; \
@@ -1411,6 +1412,30 @@ fn carry_phash_to_survivor(state: &AppState, conn: &mut PgConnection, merge_to: 
              Run recalculate_phash_total to correct it.",
             merge_to.id
         );
+    }
+}
+
+/// Why two contents were accepted as the same image.
+struct Evidence {
+    description: String,
+    /// If replacing one file with the other loses nothing: they have the same pixels, or one is
+    /// exactly what the JXL converter makes out of the other.
+    interchangeable: bool,
+}
+
+impl Evidence {
+    fn interchangeable(description: String) -> Self {
+        Self {
+            description,
+            interchangeable: true,
+        }
+    }
+
+    fn similar(description: String) -> Self {
+        Self {
+            description,
+            interchangeable: false,
+        }
     }
 }
 
@@ -1504,16 +1529,16 @@ fn merge_pair_if_duplicate(
         }
     };
 
-    // Keep the higher-resolution file; on equal resolution prefer JXL, then the smaller file.
-    // Verification requires the two to have the same dimensions today, so the tiebreakers are
-    // what actually decide; the resolution comparison is what should hold first if the duplicate
-    // check is ever relaxed to accept content that isn't the same size. Dimensions come from the
-    // decoded images rather than the database so a stale width/height can't pick the wrong file.
+    // Keep the higher-resolution file. On equal resolution, only prefer JXL and then the smaller
+    // file if nothing is lost by it. Otherwise one of the two is a recompressed copy, usually the
+    // smaller one, so the post that was uploaded first keeps its own file. Dimensions come from
+    // the decoded images rather than the database so a stale width/height can't pick the wrong file.
     let absorbed_pixels = u64::from(absorbed_image.width()) * u64::from(absorbed_image.height());
     let merge_to_pixels = u64::from(merge_to_image.width()) * u64::from(merge_to_image.height());
     let keep_absorbed_content = match absorbed_pixels.cmp(&merge_to_pixels) {
         Ordering::Greater => true,
         Ordering::Less => false,
+        Ordering::Equal if !evidence.interchangeable => false,
         Ordering::Equal => match (absorbed.mime_type == MimeType::Jxl, merge_to.mime_type == MimeType::Jxl) {
             (true, false) => true,
             (false, true) => false,
@@ -1536,7 +1561,8 @@ fn merge_pair_if_duplicate(
             };
             info!(
                 "Merged post {absorbed_id} into post {merge_to_id} \
-                 (kept {kept_mime} content, {kept_pixels} px, {kept_size} B; {evidence})"
+                 (kept {kept_mime} content, {kept_pixels} px, {kept_size} B; {})",
+                evidence.description
             );
             merged.increment();
             if keep_absorbed_content {
@@ -1841,6 +1867,41 @@ mod test {
             .load(&mut conn)?;
         assert_eq!(remaining, [1, 4], "only the lossy copy must be absorbed, into the lower ID");
         assert_eq!(load_post(1)?.mime_type, MimeType::Jxl, "JXL content wins at equal resolution");
+
+        reset_database();
+        Ok(())
+    }
+
+    /// A recompressed copy is often smaller, but must not replace the content it was made from.
+    #[test]
+    #[serial]
+    fn merge_keeps_original_over_recompressed_copy() -> AdminResult<()> {
+        let state = get_state();
+        let mut conn = get_connection()?;
+
+        let original = gradient(256, 256, 20);
+        let content_path = |post_id, mime_type| PostHash::new(&state.config, post_id, None).content_path(mime_type);
+        original.save(content_path(1, MimeType::Png)).unwrap();
+        // Not the configured quality, so this isn't what the converter would have made
+        let jxl = encode::to_jxl(&original, state.config.transcoding.image_quality + 5.0).unwrap();
+        std::fs::write(content_path(3, MimeType::Jxl), jxl).unwrap();
+        for (post_id, mime_type) in [(1, MimeType::Png), (3, MimeType::Jxl)] {
+            diesel::update(post::table.find(post_id))
+                .set((
+                    post::mime_type.eq(mime_type),
+                    post::type_.eq(PostType::Image),
+                    post::phash.eq(0x0123_4567_89ab_cdef_i64),
+                ))
+                .execute(&mut conn)?;
+        }
+        let checksum = load_post(1)?.checksum;
+
+        merge_duplicate_phash_posts(&state, &mut admin::mock_editor());
+
+        assert!(load_post(3).is_err(), "the copy must be absorbed");
+        let survivor = load_post(1)?;
+        assert_eq!(survivor.mime_type, MimeType::Png);
+        assert_eq!(survivor.checksum, checksum, "the original content must be kept");
 
         reset_database();
         Ok(())

@@ -109,7 +109,7 @@ pub enum AdminTask {
     CalculatePhash,
     #[strum(message = "Recompute perceptual hash (pHash) for all posts, including ones that have one")]
     RecalculatePhashTotal,
-    #[strum(message = "Merge related posts that hold the same image (highest resolution, then JXL, wins)")]
+    #[strum(message = "Merge related posts that hold the same image (highest resolution wins)")]
     MergeDuplicatePosts,
     #[strum(message = "Merge posts that share a pHash and hold the same image, including different resolutions")]
     MergeDuplicatePhashPosts,

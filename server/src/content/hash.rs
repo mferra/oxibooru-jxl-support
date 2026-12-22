@@ -240,10 +240,18 @@ pub fn compute_checksums(path: &Path) -> std::io::Result<(Checksum, Md5Checksum)
 /// Resizes to 32×32 grayscale, applies a 2-D DCT, and encodes the top-left 8×8
 /// coefficients as a 64-bit integer.  Images that look alike will have a low
 /// Hamming distance between their pHash values regardless of format or resolution.
+///
+/// Each bit tells if a coefficient is above the median. The first coefficient is the average
+/// brightness of the image, which can be hundreds of times larger than the rest, so it's left
+/// out: its bit is always 0. Changing how this is computed makes stored hashes incomparable
+/// with new ones until `recalculate_phash_total` is run.
 pub fn compute_phash(image: &DynamicImage) -> i64 {
     use std::f64::consts::PI;
     const DCT_SIZE: usize = 32;
     const HASH_SIZE: usize = 8;
+    // Coefficients of a flat image should all be 0, but aren't quite. Without this margin they
+    // would set random bits.
+    const ROUNDING_ERROR: f64 = 1e-6;
 
     let small = image
         .resize_exact(DCT_SIZE as u32, DCT_SIZE as u32, image::imageops::FilterType::Lanczos3)
@@ -277,11 +285,14 @@ pub fn compute_phash(image: &DynamicImage) -> i64 {
         }
     }
 
-    let mean = dct2d.iter().sum::<f64>() / (HASH_SIZE * HASH_SIZE) as f64;
+    let mut sorted = dct2d;
+    let frequencies = &mut sorted[1..];
+    frequencies.sort_unstable_by(f64::total_cmp);
+    let median = frequencies[frequencies.len() / 2];
 
     let mut hash = 0i64;
-    for (i, &val) in dct2d.iter().enumerate() {
-        if val > mean {
+    for (i, &val) in dct2d.iter().enumerate().skip(1) {
+        if val - median > ROUNDING_ERROR {
             hash |= 1i64 << i;
         }
     }
@@ -294,3 +305,53 @@ pub fn compute_url_safe_hash(content: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(hash.as_bytes())
 }
 
+#[cfg(test)]
+mod test {
+    use super::*;
+    use image::{Luma, imageops::FilterType};
+
+    fn distance(left: &DynamicImage, right: &DynamicImage) -> u32 {
+        (compute_phash(left) ^ compute_phash(right)).count_ones()
+    }
+
+    /// A page of `background` with dark blocks on it, like a screenshot or a scanned document.
+    fn page(background: u8, blocks: &[(u32, u32, u32, u32)]) -> DynamicImage {
+        DynamicImage::ImageLuma8(image::GrayImage::from_fn(400, 300, |x, y| {
+            let inside = |&(left, top, width, height): &(u32, u32, u32, u32)| {
+                (left..left + width).contains(&x) && (top..top + height).contains(&y)
+            };
+            let is_dark = blocks.iter().any(inside);
+            Luma([background - 40 * u8::from(is_dark)])
+        }))
+    }
+
+    /// The average brightness used to drown out everything else, giving all of these the same hash.
+    #[test]
+    fn phash_distinguishes_bright_images() {
+        let pages = [
+            page(255, &[(20, 20, 200, 30)]),
+            page(255, &[(150, 200, 220, 60)]),
+            page(255, &[(20, 20, 60, 260), (300, 40, 80, 80)]),
+        ];
+        for (i, left) in pages.iter().enumerate() {
+            for right in &pages[i + 1..] {
+                assert!(distance(left, right) > 12, "distance is only {}", distance(left, right));
+            }
+        }
+    }
+
+    #[test]
+    fn phash_ignores_resolution_and_brightness() {
+        let blocks = [(20, 20, 60, 260), (300, 40, 80, 80)];
+        let original = page(255, &blocks);
+        assert!(distance(&original, &original.resize_exact(200, 150, FilterType::Lanczos3)) <= 6);
+        assert!(distance(&original, &page(200, &blocks)) <= 6);
+    }
+
+    #[test]
+    fn phash_of_flat_images_is_zero() {
+        for brightness in [40, 128, 255] {
+            assert_eq!(compute_phash(&page(brightness, &[])), 0);
+        }
+    }
+}
