@@ -1672,15 +1672,15 @@ fn user_query(state: &AppState, editor: &mut PostEditor) -> AdminResult<Vec<i64>
 mod test {
     use super::{
         COMPARISON_SIZE, MAX_CHANNEL_DIFF, MAX_MEAN_DIFF, MAX_RESCALED_MEAN_DIFF, MAX_TILE_MEAN_DIFF, MIN_RESCALE_SIDE,
-        TILE_GRID, merge_duplicate_phash_posts, merge_duplicate_posts, pixel_difference, same_image_at_different_scale,
-        tile_differences,
+        TILE_GRID, apply_implications, merge_duplicate_phash_posts, merge_duplicate_posts, pixel_difference,
+        same_image_at_different_scale, tile_differences,
     };
     use crate::admin::{self, AdminResult};
     use crate::content::hash::PostHash;
     use crate::content::{decode, encode};
     use crate::model::enums::{MimeType, PostSafety, PostType};
     use crate::model::post::Post;
-    use crate::schema::{post, post_note, post_relation};
+    use crate::schema::{post, post_note, post_relation, post_tag, tag_name};
     use crate::test::*;
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
     use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
@@ -1695,6 +1695,39 @@ mod test {
             .find(post_id)
             .select(Post::as_select())
             .first(&mut get_connection()?)?)
+    }
+
+    #[test]
+    #[serial]
+    fn apply_missing_implications() -> AdminResult<()> {
+        let state = get_state();
+        let mut conn = get_connection()?;
+
+        // The "river" tag implies "water"
+        let tag_id = |conn: &mut _, name: &str| {
+            tag_name::table
+                .select(tag_name::tag_id)
+                .filter(tag_name::name.eq(name))
+                .first::<i64>(conn)
+        };
+        let river_id = tag_id(&mut conn, "river")?;
+        let water_id = tag_id(&mut conn, "water")?;
+        let posts_with = |conn: &mut _, tag_id: i64| {
+            post_tag::table
+                .select(post_tag::post_id)
+                .filter(post_tag::tag_id.eq(tag_id))
+                .order(post_tag::post_id)
+                .load::<i64>(conn)
+        };
+        let river_posts = posts_with(&mut conn, river_id)?;
+        assert!(!river_posts.is_empty());
+        diesel::delete(post_tag::table.filter(post_tag::tag_id.eq(water_id))).execute(&mut conn)?;
+
+        apply_implications(&state, &mut admin::mock_editor());
+        assert_eq!(posts_with(&mut conn, water_id)?, river_posts);
+
+        reset_database();
+        Ok(())
     }
 
     /// The lowest ID must survive with the highest-resolution file, while posts that merely collide

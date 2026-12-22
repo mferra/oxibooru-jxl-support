@@ -4,7 +4,7 @@ Internal tracking doc for reconciling upstream `oxibooru` fixes into this fork's
 `main` branch. Not part of the published docs site.
 
 - Fork point (merge-base): `f39cbfdda11631a99d52e5ea38c4419ecf93449f`
-- `master` (upstream mirror): synced through `0e9a7da0` (2026-09-20), see "Round 2" below
+- `master` (upstream mirror): synced through `81ac2b61` (2026-12-10), see "Round 3" below
 - `main` (this fork): own work on JXL, pHash, admin maintenance actions, SSRF hardening, FFmpeg handling
 - CBZ import (`comic.rs`, `POST /pool-from-archive`, `import_cbz_as_pool`, `allow_lan_archive_downloads`) was removed from `main` on 2026-10-03; the pool reader stayed. Mentions of CBZ below are historical.
 
@@ -168,8 +168,7 @@ Each upstream commit is kept as its own commit on `main` with its
 `(cherry picked from commit …)` trailer, so `git log --grep 'cherry picked from'`
 lists what has been taken.
 
-- **Last synced upstream commit: `0e9a7da0`** (2026-09-20). The next round starts from
-  `git log --reverse --no-merges 0e9a7da0..master`.
+- Last upstream commit of this round: `0e9a7da0` (2026-09-20).
 - 101 upstream commits applied, plus fork-side follow-up commits for tests and config.
 - Verified in podman (`rust:1.95-bookworm` + PostgreSQL 15): `cargo check`/`clippy` clean of errors,
   **150/150 tests passing** (123 before the round), client bundle builds with esbuild.
@@ -231,6 +230,25 @@ were moved into it:
 
 `main`'s own round-1 fixtures for the blacklist and view-privilege checks (items 6 and
 8) were replaced by upstream's equivalents (`*/blacklisted`, `*/view_unauthorized`).
+
+## Round 3 (2026-12-22): cherry-picks of `0e9a7da0..81ac2b61`
+
+Same method as round 2. All 10 upstream commits were taken, none skipped.
+
+- **Last synced upstream commit: `81ac2b61`** (2026-12-10). The next round starts from
+  `git log --reverse --no-merges 81ac2b61..master`.
+- The toolchain is now Rust 1.100 (the code uses the `!` type, so older versions don't build).
+
+Where the result differs from upstream:
+
+- `7aa3277c`: `turndown` was also removed from `client/package-lock.json`, which upstream missed.
+- `98e5884e`: the NGINX image keeps its `docker.io/` prefix, for Podman.
+- `450fbc90`: FFmpeg stays at 8.1.1; the content/thumbnail URL getters keep returning plain vectors.
+- `f2726120`, `240b021d`: the crate version stays at 0.8.0. `Cargo.lock` is upstream's plus the
+  fork's own crates at the versions they already had.
+- `489a6fe3`: only the update steps and notes that apply to the fork's compose files were taken.
+- `af6e6113`: only the task itself was taken in `admin/post.rs`, not the log rewording. Added a test.
+- `81ac2b61`: applied on top of the fork's own/any privilege checks in `api/user.rs`.
 
 ## Known merge-conflict hotspots
 
