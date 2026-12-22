@@ -244,7 +244,7 @@ Where the result differs from upstream:
 - `7aa3277c`: `turndown` was also removed from `client/package-lock.json`, which upstream missed.
 - `98e5884e`: the NGINX image keeps its `docker.io/` prefix, for Podman.
 - `450fbc90`: FFmpeg stays at 8.1.1; the content/thumbnail URL getters keep returning plain vectors.
-- `f2726120`, `240b021d`: the crate version stays at 0.8.0. `Cargo.lock` is upstream's plus the
+- `f2726120`, `240b021d`: the crate version stayed at 0.8.0 (since then it follows the fork's own tags, e.g. `0.9.10-mia`). `Cargo.lock` is upstream's plus the
   fork's own crates at the versions they already had.
 - `489a6fe3`: only the update steps and notes that apply to the fork's compose files were taken.
 - `af6e6113`: only the task itself was taken in `admin/post.rs`, not the log rewording. Added a test.

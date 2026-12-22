@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "oxibooru_server"
-version = "0.8.0"
+version = "0.9.10-mia"
 dependencies = [
  "argon2",
  "axum",
