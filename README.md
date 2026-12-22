@@ -323,7 +323,7 @@ For cron/CI use, pass the task name directly to run it once, non-interactively, 
 | `find_orphan_files`     | List post files and thumbnails that no post uses, optionally deleting them |
 | `convert_posts_to_jxl`  | Re-encode static image posts as JXL and regenerate thumbnails   |
 | `calculate_phash`       | Compute perceptual hash for posts that don't have one yet       |
-| `merge_duplicate_posts` | Merge related posts whose content is pixel-identical            |
+| `merge_duplicate_posts` | Merge related posts that hold the same image                    |
 | `merge_duplicate_phash_posts` | Merge still-image posts that share the exact same pHash   |
 
 ### `regenerate_thumbnails`
@@ -384,7 +384,7 @@ Every kept file is logged with the reason. Empty directories are left in place.
 
 ### `merge_duplicate_phash_posts`
 
-Merges still-image posts whose pHash is exactly equal. Run it after `merge_duplicate_posts`, which only merges pixel-identical pairs; this task also catches the same picture saved at another resolution or quality.
+Merges still-image posts whose pHash is exactly equal. Run it after `merge_duplicate_posts`, which only merges related pairs of equal size after comparing their pixels (allowing for lossy JXL conversion); this task also catches the same picture saved at another resolution or quality.
 
 In each group of posts sharing a pHash, the post with the highest resolution survives. On equal resolution a JXL post wins, then the smaller file, then the lower ID. The others are merged into it: tags, pools, scores, favorites, comments, descriptions and relations move to the survivor, and each merge is recorded as a snapshot. The survivor keeps its own file.
 

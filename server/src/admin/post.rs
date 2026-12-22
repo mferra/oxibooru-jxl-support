@@ -1437,17 +1437,19 @@ fn user_query(state: &AppState, editor: &mut PostEditor) -> AdminResult<Vec<i64>
 #[cfg(test)]
 mod test {
     use super::{
-        MAX_CHANNEL_DIFF, MAX_MEAN_DIFF, aspect_ratios_match, merge_duplicate_phash_posts, phash_merge_preference,
-        pixel_difference,
+        MAX_CHANNEL_DIFF, MAX_MEAN_DIFF, aspect_ratios_match, merge_duplicate_phash_posts, merge_duplicate_posts,
+        phash_merge_preference, pixel_difference,
     };
     use crate::admin::{self, AdminResult};
-    use crate::model::enums::MimeType;
+    use crate::content::hash::PostHash;
+    use crate::content::{decode, encode};
+    use crate::model::enums::{MimeType, PostType};
     use crate::model::post::Post;
-    use crate::schema::post;
+    use crate::schema::{post, post_relation};
     use crate::test::*;
     use diesel::dsl::exists;
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
-    use image::RgbaImage;
+    use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
     use serial_test::{parallel, serial};
     use std::cmp::Ordering;
 
@@ -1543,6 +1545,63 @@ mod test {
         assert_eq!(merged.checksum, survivor.checksum);
         assert_eq!(merged.width, survivor.width);
         assert!(merged.description.contains(&*absorbed_description));
+
+        reset_database();
+        Ok(())
+    }
+
+    /// A post converted to JXL no longer decodes to the exact pixels of its original, so the pair
+    /// must be recognized despite the lossy encode. A related but different image must survive.
+    #[test]
+    #[serial]
+    fn merge_original_with_its_lossy_jxl_copy() -> AdminResult<()> {
+        const SIZE: u32 = 128;
+        let state = get_state();
+        let mut conn = get_connection()?;
+
+        let texture = |blue: u8| {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(SIZE, SIZE, |x, y| {
+                Rgb([
+                    (x * 2) as u8,
+                    (y * 2) as u8,
+                    blue.wrapping_add(((x * 7) ^ (y * 5)) as u8 / 8),
+                ])
+            }))
+        };
+        let original = texture(20);
+        let different = texture(180);
+        let jxl = encode::to_jxl(&original, state.config.transcoding.image_quality).unwrap();
+
+        // Post 1 is the original PNG, post 3 its converted copy, and post 4 another picture.
+        let content_path = |post_id, mime_type| PostHash::new(&state.config, post_id, None).content_path(mime_type);
+        original.save(content_path(1, MimeType::Png)).unwrap();
+        std::fs::write(content_path(3, MimeType::Jxl), jxl).unwrap();
+        different.save(content_path(4, MimeType::Png)).unwrap();
+        for (post_id, mime_type) in [(1, MimeType::Png), (3, MimeType::Jxl), (4, MimeType::Png)] {
+            diesel::update(post::table.find(post_id))
+                .set((post::mime_type.eq(mime_type), post::type_.eq(PostType::Image)))
+                .execute(&mut conn)?;
+        }
+
+        let decoded = decode::image(&state.config, &content_path(3, MimeType::Jxl), MimeType::Jxl)?;
+        assert_ne!(decoded.to_rgba8(), original.to_rgba8(), "the copy must be lossy for this test to mean anything");
+
+        diesel::delete(post_relation::table).execute(&mut conn)?;
+        for (parent_id, child_id) in [(1, 3), (3, 1), (1, 4), (4, 1)] {
+            diesel::insert_into(post_relation::table)
+                .values((post_relation::parent_id.eq(parent_id), post_relation::child_id.eq(child_id)))
+                .execute(&mut conn)?;
+        }
+
+        merge_duplicate_posts(&state, &mut admin::mock_editor());
+
+        let remaining: Vec<i64> = post::table
+            .select(post::id)
+            .filter(post::id.eq_any([1, 3, 4]))
+            .order(post::id)
+            .load(&mut conn)?;
+        assert_eq!(remaining, [1, 4], "only the lossy copy must be absorbed, into the lower ID");
+        assert_eq!(load_post(1)?.mime_type, MimeType::Jxl, "JXL content wins at equal resolution");
 
         reset_database();
         Ok(())
