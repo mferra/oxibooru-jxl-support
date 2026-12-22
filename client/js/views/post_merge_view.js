@@ -103,6 +103,9 @@ class PostMergeView extends events.EventTarget {
                             : this._rightPost,
                     useOldContent:
                         checkedTargetPostContent !== checkedTargetPost,
+                    mergeNotes: this._formNode.querySelector(
+                        "input[name=merge-notes]"
+                    ).checked,
                 },
             })
         );

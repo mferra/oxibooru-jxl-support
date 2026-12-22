@@ -369,7 +369,7 @@ class Post extends events.EventTarget {
             });
     }
 
-    merge(targetId, useOldContent) {
+    merge(targetId, useOldContent, mergeNotes) {
         return api
             .get(uri.formatApiLink("post", targetId))
             .then((response) => {
@@ -379,6 +379,7 @@ class Post extends events.EventTarget {
                     mergeToVersion: response.version,
                     mergeTo: targetId,
                     replaceContent: useOldContent,
+                    mergeNotes: mergeNotes,
                 });
             })
             .then((response) => {

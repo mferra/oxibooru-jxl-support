@@ -7,9 +7,17 @@
             </li>
 
             <li>
-                <p>Tags, relations, scores, favorites and comments will be
-                merged. All other properties need to be handled manually.</p>
+                <p>Tags, sources, pools, relations, scores, favorites, comments
+                and descriptions will be merged, and the most restrictive safety
+                will be kept. All other properties need to be handled manually.</p>
 
+                <%= ctx.makeCheckbox({
+                    name: 'merge-notes',
+                    text: 'Also copy the notes of the removed post (only if both show the same image).',
+                }) %>
+            </li>
+
+            <li>
                 <%= ctx.makeCheckbox({required: true, text: 'I confirm that I want to merge these posts.'}) %>
             </li>
         </ul>

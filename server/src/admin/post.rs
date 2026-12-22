@@ -1441,7 +1441,7 @@ fn merge_pair_if_duplicate(
     };
 
     let merge_result: ApiResult<()> = conn.transaction(|conn| {
-        update::post::merge(conn, &state.config, &absorbed, &merge_to, keep_absorbed_content)?;
+        update::post::merge(conn, &state.config, &absorbed, &merge_to, keep_absorbed_content, true)?;
         snapshot::post::merge_snapshot(conn, admin::client(), absorbed_id, merge_to_id)?;
         Ok(())
     });
@@ -1596,9 +1596,9 @@ mod test {
     use crate::admin::{self, AdminResult};
     use crate::content::hash::PostHash;
     use crate::content::{decode, encode};
-    use crate::model::enums::{MimeType, PostType};
+    use crate::model::enums::{MimeType, PostSafety, PostType};
     use crate::model::post::Post;
-    use crate::schema::{post, post_relation};
+    use crate::schema::{post, post_note, post_relation};
     use crate::test::*;
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
     use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
@@ -1641,6 +1641,9 @@ mod test {
             .set(post::phash.eq(PHASH))
             .execute(&mut conn)?;
         diesel::delete(post_relation::table).execute(&mut conn)?;
+        diesel::update(post::table.find(3))
+            .set(post::safety.eq(PostSafety::Unsafe))
+            .execute(&mut conn)?;
         let absorbed = load_post(3)?;
 
         merge_duplicate_phash_posts(&state, &mut admin::mock_editor());
@@ -1657,6 +1660,12 @@ mod test {
         assert_eq!(survivor.checksum, absorbed.checksum);
         assert_eq!(survivor.phash, Some(PHASH));
         assert!(survivor.description.contains(&*absorbed.description));
+        assert_eq!(survivor.safety, PostSafety::Unsafe, "most restrictive safety must be kept");
+        let notes: Vec<String> = post_note::table
+            .select(post_note::text)
+            .filter(post_note::post_id.eq(1))
+            .load(&mut conn)?;
+        assert_eq!(notes, ["My favorite part"]);
         let content_path = PostHash::new(&state.config, 1, None).content_path(MimeType::Png);
         let content = decode::image(&state.config, &content_path, MimeType::Png)?;
         assert_eq!((content.width(), content.height()), (512, 512));

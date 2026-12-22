@@ -425,8 +425,9 @@ Pairs that fail are logged with the measurements and left untouched, as are:
 
 Merge policy is the same as `merge_duplicate_posts`: the **lower post ID survives**, and the
 **higher-resolution content file is kept** (JXL preferred at equal resolution, then the smaller
-file). Tags, sources, pools, scores, favorites, comments, descriptions, and relations are merged into the
-surviving post exactly as the post-merge API does, and a merge snapshot is recorded for auditing.
+file). Tags, sources, pools, scores, favorites, comments, notes, descriptions, and relations are merged
+into the surviving post, which also takes the most restrictive safety of the two. A merge snapshot is
+recorded for auditing.
 The surviving post's pHash is updated when it ends up holding the other post's file.
 
 Absorbed content files are only deleted from disk when `delete_source_files` is enabled in

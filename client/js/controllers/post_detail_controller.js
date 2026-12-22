@@ -75,7 +75,11 @@ class PostDetailController extends BasePostController {
         this._view.clearMessages();
         this._view.disableForm();
         e.detail.post
-            .merge(e.detail.targetPost.id, e.detail.useOldContent)
+            .merge(
+                e.detail.targetPost.id,
+                e.detail.useOldContent,
+                e.detail.mergeNotes
+            )
             .then(
                 () => {
                     this._installView(e.detail.post, "merge");

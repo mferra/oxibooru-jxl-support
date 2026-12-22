@@ -806,16 +806,19 @@ struct PostMergeBody {
     post_info: MergeBody<i64>,
     /// If true, replace target post content with source post content.
     replace_content: bool,
+    /// If true, copy source post notes to the target post. Defaults to false.
+    #[serde(default)]
+    merge_notes: bool,
 }
 
 /// Removes source post and merges all of its data to the target post.
 ///
-/// Merges all tags, relations, scores, favorites and comments from the source
-/// to the target post. If `replaceContent` is set to true, content of the
-/// target post is replaced using the content of the source post; otherwise it
-/// remains unchanged. Source post properties such as its safety, source,
-/// whether to loop the video and other scalar values do not get transferred
-/// and are discarded.
+/// Merges all tags, sources, pools, relations, scores, favorites, comments and
+/// descriptions from the source to the target post, which also takes the most
+/// restrictive safety of the two. If `replaceContent` is set to true, content
+/// of the target post is replaced using the content of the source post;
+/// otherwise it remains unchanged. If `mergeNotes` is set to true, notes of the
+/// source post are copied to the target post; otherwise they are discarded.
 #[utoipa::path(
     post,
     path = "/post-merge",
@@ -863,7 +866,14 @@ async fn merge(
             api::verify_version(absorbed_post.last_edit_time, body.post_info.remove_version)?;
             api::verify_version(merge_to_post.last_edit_time, body.post_info.merge_to_version)?;
 
-            update::post::merge(conn, &ctx.config, &absorbed_post, &merge_to_post, body.replace_content)?;
+            update::post::merge(
+                conn,
+                &ctx.config,
+                &absorbed_post,
+                &merge_to_post,
+                body.replace_content,
+                body.merge_notes,
+            )?;
             snapshot::post::merge_snapshot(conn, ctx.client, absorbed_id, merge_to_id)?;
             Ok(())
         }
@@ -1426,7 +1436,7 @@ async fn convert_to_jxl(
 mod test {
     use crate::api::error::ApiResult;
     use crate::filesystem::Directory;
-    use crate::model::enums::{ResourceType, UserRank};
+    use crate::model::enums::{PostSafety, ResourceType, UserRank};
     use crate::model::post::Post;
     use crate::schema::{post, post_feature, post_statistics, tag, tag_name, user, user_statistics};
     use crate::search::post::Token;
@@ -1598,7 +1608,8 @@ mod test {
         assert_ne!(new_post.file_size, post.file_size);
         assert_ne!(new_post.width, post.width);
         assert_ne!(new_post.height, post.height);
-        assert_eq!(new_post.safety, post.safety);
+        assert_eq!(post.safety, PostSafety::Safe);
+        assert_eq!(new_post.safety, PostSafety::Sketchy);
         assert_ne!(new_post.type_, post.type_);
         assert_ne!(new_post.mime_type, post.mime_type);
         assert_ne!(new_post.checksum, post.checksum);
@@ -1608,6 +1619,23 @@ mod test {
         assert_eq!(new_post.description, post.description);
         assert_eq!(new_post.creation_time, post.creation_time);
         assert!(new_post.last_edit_time > post.last_edit_time);
+        reset_database();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn merge_with_notes() -> ApiResult<()> {
+        verify_response("POST /post-merge/?fields=id,safety,source,notes,noteCount", "post/merge/with_notes").await?;
+        reset_database();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn merge_without_notes() -> ApiResult<()> {
+        verify_response("POST /post-merge/?fields=id,safety,source,notes,noteCount", "post/merge/without_notes")
+            .await?;
         reset_database();
         Ok(())
     }

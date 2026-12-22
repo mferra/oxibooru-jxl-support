@@ -1,0 +1,25 @@
+{
+    "id": 2,
+    "safety": "sketchy",
+    "source": "gif.gif\nbmp.bmp",
+    "notes": [
+        {
+            "polygon": [
+                [
+                    0.0,
+                    0.0
+                ],
+                [
+                    0.0,
+                    1.0
+                ],
+                [
+                    1.0,
+                    0.0
+                ]
+            ],
+            "text": "My favorite part"
+        }
+    ],
+    "noteCount": 1
+}

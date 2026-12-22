@@ -942,7 +942,8 @@ data.
         "remove":         <source-post-id>,
         "mergeToVersion": <target-post-version>,
         "mergeTo":        <target-post-id>,
-        "replaceContent": <true-or-false>
+        "replaceContent": <true-or-false>,
+        "mergeNotes":     <true-or-false>  // optional, false by default
     }
     ```
 
@@ -959,12 +960,14 @@ data.
 
 - **Description**
 
-    Removes source post and merges all of its tags, relations, scores,
-    favorites and comments to the target post. If `replaceContent` is set to
+    Removes source post and merges all of its tags, sources, pools, relations,
+    scores, favorites, comments and description to the target post, which also
+    takes the most restrictive safety of the two. If `replaceContent` is set to
     true, content of the target post is replaced using the content of the
-    source post; otherwise it remains unchanged. Source post properties such as
-    its safety, source, whether to loop the video and other scalar values do
-    not get transferred and are discarded.
+    source post; otherwise it remains unchanged. If `mergeNotes` is set to
+    true, notes of the source post are copied to the target post, skipping
+    those it already has; otherwise they are discarded. Only set it if both
+    posts show the same image, as notes keep their relative position.
 
 ### Adding post to favorites
 - **Request**

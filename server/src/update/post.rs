@@ -9,7 +9,8 @@ use crate::model::comment::OrphanedComment;
 use crate::model::enums::{MimeType, PostType, ResourceProperty, ResourceType};
 use crate::model::pool::PoolPost;
 use crate::model::post::{
-    CompressedSignature, OrphanedPostFeature, Post, PostFavorite, PostRelation, PostScore, PostTag, SignatureIndexes,
+    CompressedSignature, OrphanedPostFeature, Post, PostFavorite, PostNote, PostRelation, PostScore, PostTag,
+    SignatureIndexes,
 };
 use crate::resource::post::Note;
 use crate::schema::{
@@ -142,12 +143,16 @@ pub fn set_notes(conn: &mut PgConnection, post_id: i64, notes: &[Note]) -> Query
 /// if just updating the rows is more efficient. This is because we use triggers
 /// to count post statistics like tag count, comment count, etc. and most of
 /// these triggers only fire when inserting or deleting rows.
+///
+/// The notes of `absorbed_post` are only kept if `merge_notes` is set, as their positions
+/// are only meaningful if both posts show the same image.
 pub fn merge(
     conn: &mut PgConnection,
     config: &Config,
     absorbed_post: &Post,
     merge_to_post: &Post,
     replace_content: bool,
+    merge_notes: bool,
 ) -> ApiResult<()> {
     let absorbed_id = absorbed_post.id;
     let merge_to_id = merge_to_post.id;
@@ -293,9 +298,35 @@ pub fn merge(
         .set(post::description.eq(merged_description.trim()))
         .execute(conn)?;
 
-    // Merge sources
+    // Merge notes, skipping those the post already has
+    if merge_notes {
+        let merge_to_notes: Vec<PostNote> = post_note::table.filter(post_note::post_id.eq(merge_to_id)).load(conn)?;
+        let absorbed_notes: Vec<PostNote> = post_note::table
+            .filter(post_note::post_id.eq(absorbed_id))
+            .order(post_note::id)
+            .load(conn)?;
+        let new_notes: Vec<Note> = absorbed_notes
+            .into_iter()
+            .filter(|note| {
+                !merge_to_notes
+                    .iter()
+                    .any(|existing| existing.polygon == note.polygon && existing.text == note.text)
+            })
+            .map(Note::new)
+            .collect();
+        let new_notes: Vec<_> = new_notes
+            .iter()
+            .map(|note| note.to_new_post_note(merge_to_id))
+            .collect();
+        new_notes.insert_into(post_note::table).execute(conn)?;
+    }
+
+    // Merge sources and keep the most restrictive safety
     diesel::update(post::table.find(merge_to_id))
-        .set(post::source.eq(merge_sources(&merge_to_post.source, &absorbed_post.source)))
+        .set((
+            post::source.eq(merge_sources(&merge_to_post.source, &absorbed_post.source)),
+            post::safety.eq(merge_to_post.safety.max(absorbed_post.safety)),
+        ))
         .execute(conn)?;
 
     // If replacing content, update post signature. This needs to be done before deletion because post signatures cascade
